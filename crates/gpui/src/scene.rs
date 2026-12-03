@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    bounds_tree::BoundsTree, window::DevicePaintTransform,
 };
 use smallvec::SmallVec;
 use std::{
@@ -69,6 +69,8 @@ pub struct Scene {
     /// true, so a view that hides and shows again rebuilds nothing.
     pub native_views_attached: bool,
     animations: Vec<SpriteAnimation>,
+    /// Where primitives inserted now are moved to (`Window::with_paint_transform`).
+    pub(crate) paint_transform: Option<DevicePaintTransform>,
 }
 
 #[expect(missing_docs)]
@@ -99,6 +101,8 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        // A replayed animation keeps the transform it was first inserted under.
+        animation.paint_transform = self.paint_transform.or(animation.paint_transform);
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -127,7 +131,10 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            let matrix = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = animation
+                .paint_transform
+                .map_or(matrix, |transform| transform.matrix(matrix));
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -226,7 +233,13 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
+        if let Some(transform) = &self.paint_transform {
+            if !transform.transform.paints() {
+                return false;
+            }
+            transform.apply(&mut primitive);
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -288,6 +301,8 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        // Replayed primitives were moved by the paint transform when first inserted.
+        let paint_transform = self.paint_transform.take();
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -305,6 +320,7 @@ impl Scene {
                 PaintOperation::EndLayer => self.pop_layer(),
             }
         }
+        self.paint_transform = paint_transform;
     }
 
     pub fn finish(&mut self) {
@@ -1105,6 +1121,7 @@ pub(crate) struct SpriteAnimation {
     scale_factor: f32,
     base_color: Hsla,
     sprite_index: usize,
+    paint_transform: Option<DevicePaintTransform>,
 }
 
 impl SpriteAnimation {
@@ -1119,6 +1136,7 @@ impl SpriteAnimation {
             scale_factor,
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
+            paint_transform: None,
         }
     }
 }

@@ -78,12 +78,15 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod bounds_history;
 mod native_view;
+mod paint_transform;
 mod prompts;
 
 pub use a11y::{A11ySubtreeBuilder, PASSWORD_MASKING_CHARACTER};
 pub use a11y::announce::{Assertiveness, LIVE_MESSAGE_DURATION};
 use native_view::NativeViewState;
 pub use native_view::{InvalidGraft, NativeView, NativeViewA11yNode, NativeViewId};
+pub(crate) use paint_transform::DevicePaintTransform;
+pub use paint_transform::PaintTransform;
 mod native_view_input;
 pub mod native_view_placement;
 use native_view_input::Occlusion;
@@ -5854,7 +5857,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let (path, content_mask) = self.transform_path(path, self.content_mask());
         let opacity = self.element_opacity();
         let color: Background = color.into();
         self.next_frame.scene.insert_primitive(PaintedPath::new(

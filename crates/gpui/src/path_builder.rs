@@ -407,6 +407,27 @@ impl Path {
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
         crate::path_winding::bin(&self.curves, self.even_odd, scale)
     }
+
+    /// The path with every point `p` moved to `p * scale + offset`, for a paint transform.
+    /// A positive `scale` keeps each curve monotone and downward, so only points move.
+    pub(crate) fn transformed(&self, scale: f32, offset: Point<f32>) -> Self {
+        let place = |p: Point<f32>| point(p.x * scale + offset.x, p.y * scale + offset.y);
+        let stretch = |v: Point<f32>| point(v.x * scale, v.y * scale);
+        Self {
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: place(curve.p0),
+                    p1: place(curve.p1),
+                    a: stretch(curve.a),
+                    b: stretch(curve.b),
+                    ..*curve
+                })
+                .collect(),
+            even_odd: self.even_odd,
+        }
+    }
 }
 
 /// A path's contours as monotone curves, collected by [`PathBuilder`].
