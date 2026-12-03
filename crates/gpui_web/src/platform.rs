@@ -55,6 +55,8 @@ pub struct WebPlatform {
     accessibility_display_listeners: RefCell<Vec<EventListenerHandle>>,
     /// Makes each window's accessibility adapter (`set_a11y_host`); none until the app's platform installs one.
     a11y_host: RefCell<Option<crate::A11yHostFactory>>,
+    /// The browser's text scale (`text_scale.rs`), followed once the app asks.
+    text_scale: RefCell<crate::text_scale::TypographyObserver>,
 }
 
 /// The CSS media queries that carry the OS's settings: (reduce motion, reduce transparency). Browsers without
@@ -229,6 +231,7 @@ impl WebPlatform {
             callback: RefCell::new(None),
         });
         let lifecycle_listeners = lifecycle_listeners(&browser_window, &lifecycle);
+        let text_scale = RefCell::new(crate::text_scale::TypographyObserver::new(&browser_window));
 
         Self {
             browser_window,
@@ -251,6 +254,7 @@ impl WebPlatform {
             _lifecycle_listeners: lifecycle_listeners,
             accessibility_display_listeners: RefCell::new(Vec::new()),
             a11y_host: RefCell::new(None),
+            text_scale,
         }
     }
 
@@ -575,6 +579,16 @@ impl Platform for WebPlatform {
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().reopen = Some(callback);
+    }
+
+    fn text_scale_factor(&self) -> f32 {
+        self.text_scale.borrow().factor()
+    }
+
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.text_scale
+            .borrow_mut()
+            .observe(&self.browser_window, callback);
     }
 
     fn accessibility_display_settings(&self) -> Option<AccessibilityDisplaySettings> {
