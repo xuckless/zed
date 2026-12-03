@@ -1449,6 +1449,26 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Report this element as the active descendant of the element that tracks `focus_handle`, while that handle
+    /// is focused (`aria-activedescendant` on the focused element, which keeps keyboard focus).
+    ///
+    /// Unlike [`aria_active_descendant`][Self::aria_active_descendant], the focused element need not be an
+    /// ancestor: a combobox's highlighted option sits in a deferred popup, while focus stays in its text field.
+    /// The tree's focus stays on the focused element; AccessKit reports this element as focused to assistive
+    /// technology. The element needs an id and a [`role`][Self::role]. Set it on one element per frame.
+    fn aria_active_descendant_for(mut self, focus_handle: &FocusHandle) -> Self {
+        self.interactivity().active_descendant_for = Some(focus_handle.clone());
+        self
+    }
+
+    /// Say that this element controls the element whose [`accessibility_id`][Self::accessibility_id] is `id`
+    /// (`aria-controls`): a combobox controls its listbox. Call it again for each further element. A name no
+    /// element in the window carries this frame (a closed popup's) is left out.
+    fn aria_controls(mut self, id: impl Into<SharedString>) -> Self {
+        self.interactivity().aria.controls.push(id.into());
+        self
+    }
+
     /// Contribute synthetic accessibility nodes — nodes that don't correspond
     /// to any element — as children of this element's a11y node. For example,
     /// text runs describing an editor's text content.
@@ -2381,6 +2401,7 @@ pub(crate) struct AriaProperties {
     pub(crate) column_count: Option<usize>,
     pub(crate) live: Option<accesskit::Live>,
     pub(crate) form: crate::window::a11y::form::FormProperties,
+    pub(crate) controls: SmallVec<[SharedString; 1]>,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -2455,6 +2476,7 @@ pub struct Interactivity {
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
+    pub(crate) active_descendant_for: Option<FocusHandle>,
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
@@ -2619,6 +2641,17 @@ impl Interactivity {
                     .a11y
                     .set_active_descendant(global_id.accesskit_node_id());
             }
+        }
+        if window.a11y.is_active()
+            && let Some(global_id) = global_id
+        {
+            let active =
+                (self.active_descendant_for.as_ref()).is_some_and(|h| h.is_focused(window));
+            let id = global_id.accesskit_node_id();
+            window
+                .a11y
+                .nodes
+                .claim_relations(id, &self.aria.controls, active);
         }
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,

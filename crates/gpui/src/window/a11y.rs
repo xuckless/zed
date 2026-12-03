@@ -107,6 +107,7 @@ pub(crate) mod form;
 #[cfg(test)]
 mod form_tests;
 pub(crate) mod password;
+mod relations;
 mod set_value;
 pub use password::PASSWORD_MASKING_CHARACTER;
 pub(crate) mod debug;
@@ -424,6 +425,8 @@ pub(crate) struct A11yNodeBuilder {
     /// pattern, which allows a focused container to act as if a descendant is
     /// focused.
     active_descendant: Option<NodeId>,
+    /// This frame's `controls` and focus-handle active-descendant claims (relations.rs).
+    relations: relations::Relations,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
@@ -439,6 +442,7 @@ impl A11yNodeBuilder {
             numeric_values: FxHashMap::default(),
             focus: None,
             active_descendant: None,
+            relations: relations::Relations::default(),
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
         }
@@ -470,6 +474,7 @@ impl A11yNodeBuilder {
     fn on_add(&mut self, id: NodeId, node: &mut accesskit::Node) {
         self.lift_set_size(node);
         self.note_numeric_value(id, node);
+        self.relations.note(id, node);
         if let Some(parent) = self.ids_stack.last() {
             self.parents.insert(id, *parent);
         }
@@ -537,6 +542,7 @@ impl A11yNodeBuilder {
         self.seen_ids.clear();
         self.parents.clear();
         self.numeric_values.clear();
+        self.relations.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
@@ -643,6 +649,7 @@ impl A11yNodeBuilder {
             tree_id: accesskit::TreeId::ROOT,
             focus,
         };
+        self.relations.apply(&mut update);
         // Here, not as nodes are pushed: a node stays mutable on the stack (`A11ySubtreeBuilder::parent_node`).
         password::mask_passwords(&mut update);
 
