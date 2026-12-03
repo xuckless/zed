@@ -5,6 +5,8 @@
 
 #[cfg(target_family = "wasm")]
 mod a11y_host;
+#[cfg(target_family = "wasm")]
+mod browser_history;
 pub mod canvas_fallback;
 
 pub use canvas_fallback::CanvasFontFallback;
@@ -45,6 +47,8 @@ mod text_editing;
 mod text_scale;
 #[cfg(target_family = "wasm")]
 mod text_system;
+#[cfg(target_family = "wasm")]
+mod url_strategy;
 #[cfg(target_family = "wasm")]
 mod viewport;
 #[cfg(target_family = "wasm")]

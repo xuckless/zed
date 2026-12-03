@@ -96,6 +96,8 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_slop: Cell<Pixels>,
     /// DOM elements shown under the canvas (`NativeView`).
     pub(crate) native_views: NativeViews,
+    /// The browser's back button trap, once the app handles back (url_strategy.rs).
+    pub(crate) browser_history: RefCell<Option<Rc<crate::url_strategy::BrowserUrlStrategy>>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     raf_id: Cell<Option<i32>>,
@@ -245,6 +247,7 @@ impl WebWindow {
             touch_tap_candidate: Cell::new(None),
             touch_slop: Cell::new(params.gesture_tuning.touch_slop),
             native_views: NativeViews::default(),
+            browser_history: RefCell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             raf_id: Cell::new(None),
@@ -264,6 +267,7 @@ impl WebWindow {
         }
 
         let event_listeners = inner.register_event_listeners();
+        inner.install_browser_history_on_reload();
         let safe_area_observer_closure = Closure::wrap(Box::new({
             let inner = Rc::downgrade(&inner);
             move |_: js_sys::Array| {
@@ -928,6 +932,14 @@ impl PlatformWindow for WebWindow {
 
     fn set_gesture_tuning(&self, tuning: gpui::GestureTuning) {
         self.inner.touch_slop.set(tuning.touch_slop);
+    }
+
+    // Flutter's Navigator selects the single-entry history; the app's answer to each back press decides whether the
+    // page leaves, so `false` keeps the trap (url_strategy.rs).
+    fn set_framework_handles_back(&self, framework_handles_back: bool) {
+        if framework_handles_back {
+            self.inner.install_browser_history();
+        }
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
