@@ -865,13 +865,16 @@ impl PlatformWindow for WebWindow {
         self.inner.ime_mirror.blur();
         self.inner.suppress_focus_status_events.set(false);
         // Chrome can coalesce a same-task blur/focus and leave the keyboard
-        // visible. Restore the hardware-key receiver after this task instead.
+        // visible. Restore the hardware-key receiver after this task instead,
+        // unless DOM focus has gone elsewhere meanwhile: an element a screen
+        // reader focused (the accessibility host's), or a native view's.
         let callback = Closure::once_into_js({
             let inner = Rc::downgrade(&self.inner);
             move || {
                 if let Some(inner) = inner.upgrade()
                     && !inner.ime_mirror.virtual_keyboard_enabled()
                     && inner.state.borrow().is_active
+                    && inner.ime_mirror.focus_is_free()
                 {
                     inner.suppress_focus_status_events.set(true);
                     inner.ime_mirror.focus();

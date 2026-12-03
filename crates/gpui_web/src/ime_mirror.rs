@@ -301,10 +301,15 @@ impl ImeMirror {
                 return false;
             }
         };
-        // Copied attributes; the configuration's own are applied after.
-        for name in ["style", "inputmode", "readonly"] {
-            if let Some(value) = old.get_attribute(name) {
-                new.html().set_attribute(name, &value).ok();
+        // Copied attributes; the configuration's own are applied after. The
+        // accessibility host's (`id`, `aria-*`: the field it labels the
+        // element as) stay with the element too.
+        let names = old.get_attribute_names();
+        for name in names.iter().filter_map(|name| name.as_string()) {
+            let copied = matches!(name.as_str(), "style" | "inputmode" | "readonly" | "id")
+                || name.starts_with("aria-");
+            if copied && let Some(value) = old.get_attribute(&name) {
+                new.html().set_attribute(&name, &value).ok();
             }
         }
         let focused = self.is_focused();
@@ -376,6 +381,27 @@ impl ImeMirror {
             .and_then(|window| window.document())
             .and_then(|document| document.active_element())
             .is_some_and(|active| &active == element)
+    }
+
+    /// Whether the mirror may take DOM focus back without taking it from
+    /// anyone: nothing holds focus (the body has it) or the mirror itself
+    /// does. An element that took focus (the accessibility host's, a native
+    /// view's) keeps it.
+    pub(crate) fn focus_is_free(&self) -> bool {
+        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            return true;
+        };
+        let element = self.element.borrow();
+        let mirror: &web_sys::Element = element.html().as_ref();
+        match document.active_element() {
+            None => true,
+            Some(active) => {
+                &active == mirror
+                    || document
+                        .body()
+                        .is_some_and(|body| &active == AsRef::<web_sys::Element>::as_ref(&body))
+            }
+        }
     }
 
     pub(crate) fn blur(&self) {
