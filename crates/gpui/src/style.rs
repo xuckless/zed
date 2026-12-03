@@ -295,6 +295,10 @@ pub struct Style {
     /// The material drawn from what is behind this element, under its background (CSS `backdrop-filter`)
     pub backdrop: Option<Backdrop>,
 
+    /// Merges the backdrops painted inside this element into one glass, flowing together within this distance
+    /// ([`crate::BackdropGroup`])
+    pub backdrop_group: Option<Pixels>,
+
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
@@ -753,7 +757,9 @@ impl Style {
 
         window.paint_inset_shadows(bounds, corner_radii, self.corner_shape, &self.box_shadow);
 
-        continuation(window, cx);
+        window.with_backdrop_group(bounds, self.backdrop_group, |window| {
+            continuation(window, cx)
+        });
 
         if self.is_border_visible() {
             let border_widths = self.border_widths.to_pixels(rem_size);
@@ -824,6 +830,7 @@ impl Default for Style {
             corner_radii: Corners::default(),
             corner_shape: CornerShape::Circular,
             backdrop: None,
+            backdrop_group: None,
             box_shadow: Default::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,

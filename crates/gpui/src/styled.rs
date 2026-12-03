@@ -516,6 +516,13 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Merges the backdrops this element's children paint into one glass: their shapes flow together when closer
+    /// than `merge`, and they are drawn in one pass beneath what the children paint over them (a glass container).
+    fn backdrop_group(mut self, merge: impl Into<crate::Pixels>) -> Self {
+        self.style().backdrop_group = Some(merge.into());
+        self
+    }
+
     /// Returns a mutable reference to the text style that has been configured on this element.
     fn text_style(&mut self) -> &mut TextStyleRefinement {
         let style: &mut StyleRefinement = self.style();

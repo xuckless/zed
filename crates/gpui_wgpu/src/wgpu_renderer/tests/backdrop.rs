@@ -281,9 +281,9 @@ fn backdrop_shaders_are_valid_wgsl() {
 }
 
 #[test]
-fn backdrop_records_are_38_words() {
-    // `shaders_material_webgl.wgsl` reads 38 words per backdrop.
-    assert_eq!(std::mem::size_of::<gpui::PaintBackdrop>(), 38 * 4);
+fn backdrop_records_are_62_words() {
+    // `shaders_material.wgsl` reads 62 words per backdrop (`BACKDROP_WORDS`).
+    assert_eq!(std::mem::size_of::<gpui::PaintBackdrop>(), 62 * 4);
 }
 
 #[test]
@@ -339,8 +339,9 @@ fn gpu_tier_rows() {
     }
 }
 
-/// Measures GPU time per 1080p frame with 0, 1 and 10 glass panes, capturing every frame and reusing, and of 40
-/// rounded quads over their shadows, per corner shape (docs/material-wgpu.md, "Numbers"). GPU time is the wait from submission to completion, averaged over 120 frames after 20 warm-up frames.
+/// Measures GPU time per 1080p frame with 0, 1, 4 and 10 glass panes, and 4 in one group (patch 0158), capturing every
+/// frame and reusing, and of 40 rounded quads over their shadows, per corner shape (docs/material-wgpu.md,
+/// "Numbers"). GPU time is the wait from submission to completion, averaged over 120 frames after 20 warm-up frames.
 /// Run with `scripts/patch-test.sh backdrop_frame_times --ignored --nocapture`.
 #[cfg(target_os = "linux")]
 #[test]
@@ -351,7 +352,7 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
         width: DevicePixels(1920),
         height: DevicePixels(1080),
     };
-    let panes = |count: usize, corner_shape: CornerShape| -> Vec<gpui::PaintBackdrop> {
+    let panes = |count: usize, corner_shape: CornerShape, merge: Option<f32>| -> Vec<gpui::PaintBackdrop> {
         let mut pane = golden_backdrop(BackdropMaterial::glass(), MaterialTier::Full);
         pane.corner_shape = corner_shape;
         pane.content_mask.bounds = Bounds::new(
@@ -376,6 +377,15 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
                         ),
                         gpui::size(320.0.into(), 360.0.into()),
                     ),
+                    group: merge.map_or(gpui::BackdropGroup::NONE, |merge| {
+                        gpui::BackdropGroup::new(
+                            Bounds::new(
+                                gpui::point(60.0.into(), 140.0.into()),
+                                gpui::size(1800.0.into(), 800.0.into()),
+                            ),
+                            merge.into(),
+                        )
+                    }),
                     ..pane
                 })
                 .collect(),
@@ -447,18 +457,23 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
         renderer.core.adapter_info.name, renderer.core.adapter_info.backend
     );
     use CornerShape::{Circular, Continuous};
-    // (row name, panes, the marker changes every frame so every batch captures, the panes' corner shape)
+    // (row name, panes, the marker changes every frame so every batch captures, the panes' corner shape, the merge
+    // of their group)
     let glass = [
-        ("no glass", 0, true, Circular),
-        ("1 pane, capturing", 1, true, Circular),
-        ("1 pane, reusing", 1, false, Circular),
-        ("10 panes, capturing", 10, true, Circular),
-        ("10 panes, reusing", 10, false, Circular),
-        ("10 continuous panes, capturing", 10, true, Continuous),
-        ("10 continuous panes, reusing", 10, false, Continuous),
+        ("no glass", 0, true, Circular, None),
+        ("1 pane, capturing", 1, true, Circular, None),
+        ("1 pane, reusing", 1, false, Circular, None),
+        ("4 panes, capturing", 4, true, Circular, None),
+        ("4 panes, reusing", 4, false, Circular, None),
+        ("4 panes in a group, capturing", 4, true, Circular, Some(24.0)),
+        ("4 panes in a group, reusing", 4, false, Circular, Some(24.0)),
+        ("10 panes, capturing", 10, true, Circular, None),
+        ("10 panes, reusing", 10, false, Circular, None),
+        ("10 continuous panes, capturing", 10, true, Continuous, None),
+        ("10 continuous panes, reusing", 10, false, Continuous, None),
     ]
-    .map(|(name, count, capture, corner_shape)| {
-        let panes = panes(count, corner_shape);
+    .map(|(name, count, capture, corner_shape, merge)| {
+        let panes = panes(count, corner_shape, merge);
         (name, [scene(&panes, 0), scene(&panes, 1)], capture)
     });
     // (row name, corner shape)

@@ -38,6 +38,7 @@ fn backdrop(
         },
         corner_radii: Corners::all(ScaledPixels(16.)),
         material,
+        group: gpui::BackdropGroup::NONE,
     }
 }
 
@@ -78,7 +79,7 @@ fn opaque_prepass_segments_end_at_each_backdrop() {
 #[test]
 fn the_shader_reads_the_rust_layouts() {
     // material.metal's BackdropInstance and scene.h's BackdropUniforms.
-    assert_eq!(mem::size_of::<PaintBackdrop>(), 152);
+    assert_eq!(mem::size_of::<PaintBackdrop>(), 248);
     assert_eq!(mem::size_of::<BackdropUniforms>(), 36);
 }
 

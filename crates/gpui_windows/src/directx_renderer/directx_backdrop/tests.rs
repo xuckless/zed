@@ -82,6 +82,7 @@ fn glass(rect: [f32; 4], material: BackdropMaterial, target: [u32; 2]) -> PaintB
         content_mask: whole_target(target),
         corner_radii: Corners::all(ScaledPixels(16.)),
         material,
+        group: gpui::BackdropGroup::NONE,
     }
 }
 

@@ -1,44 +1,36 @@
 // --- backdrop materials --- //
 
 // Ported from the owner's glass shader (private) @ 8bba8d9 (`shader.ts`: the build and glass modes, `sdgBox`,
-// `bend`, `hit`, `tent`, `back`, `finish`; `engine.ts`: the pyramid); the Parallax owner's own code, contributed
-// under Apache-2.0. Concatenated after `shaders.wgsl` and an instance transport (`shaders_material_storage.wgsl` or
-// `shaders_material_webgl.wgsl`), so it reuses GPUI's globals, colour and clipping helpers.
+// `field`, `bend`, `hit` with its pulse and held-touch light, `tent`, `back`, `finish`; `engine.ts`: the pyramid);
+// the Parallax owner's own code, contributed under Apache-2.0. Concatenated after `shaders.wgsl` and an instance
+// transport (`shaders_material_storage.wgsl` or `shaders_material_webgl.wgsl`), so it reuses GPUI's globals, colour
+// and clipping helpers.
 //
-// What changed from the source: one pane per instance (groups, layers, ink, shapes, water, damage, pulses and touch
-// light are later work), per-corner radii, lengths in device pixels, no shadow (GPUI draws box shadows), the
-// pyramid is captured from the frame drawn so far rather than painted once, grain hashes the pixel with integers
-// (`pcg2d`) so every backend draws the same grain, `luminosity` is new, and the plain mode is the blit of an
-// indirect frame.
+// What changed from the source: a group's members are the panes of one `field` (at most 16, each drawn by its own
+// instance, which keeps the pixels it is nearest), per-corner radii, a pane's shape can be on its way from another
+// rect (`morph`), one glow per pane in place of the pulse list and held touch (its press motion drives it, without
+// the breathing), a mask over how much of the material shows, lengths in device pixels, no shadow (GPUI draws box
+// shadows), the pyramid is captured from the frame drawn so far rather than painted once, grain hashes the pixel
+// with integers (`pcg2d`) so every backend draws the same grain, `luminosity` is new, and the plain mode is the
+// blit of an indirect frame. Layers, ink, drawn shapes, water and damage are not ported.
 //
-// Lengths are device pixels, y down. The material's four rows are the source's pane rows, reordered:
-//   shape   bezel, curve, depth, soft
-//   optics  ior, dispersion, gap, frost
-//   show    milk, stain, saturation, luminosity
-//   finish  grain, edge, shine, opacity
-
-struct MaterialRow {
-    x: f32,
-    y: f32,
-    z: f32,
-    w: f32,
-}
-
-// `PaintBackdrop` as the scene holds it (152 bytes; `material.rs` pins the layout).
-struct Backdrop {
-    order: u32,
-    // The tier in the low half, the corner shape in the high half.
-    tier_shape: u32,
-    bounds: Bounds,
-    content_mask: Bounds,
-    corner_radii: Corners,
-    shape: MaterialRow,
-    optics: MaterialRow,
-    show: MaterialRow,
-    finish: MaterialRow,
-    tint: Hsla,
-    fallback: Hsla,
-}
+// Lengths are device pixels, y down. A `PaintBackdrop` record (248 bytes; `material.rs` pins the layout) is read
+// in rows of four words at these word offsets:
+const BACKDROP_WORDS: u32 = 62u;
+const ROW_HEAD: u32 = 0u; // order, tier and corner shape
+const ROW_BOUNDS: u32 = 2u;
+const ROW_CONTENT_MASK: u32 = 6u;
+const ROW_RADII: u32 = 10u; // top left, top right, bottom right, bottom left
+const ROW_SHAPE: u32 = 14u; // bezel, curve, depth, soft
+const ROW_OPTICS: u32 = 18u; // ior, dispersion, gap, frost
+const ROW_SHOW: u32 = 22u; // milk, stain, saturation, luminosity
+const ROW_FINISH: u32 = 26u; // grain, edge, shine, opacity
+const ROW_TINT: u32 = 30u; // hsla
+const ROW_GLOW: u32 = 38u; // x, y (from the bounds' origin), radius, intensity
+const ROW_MORPH: u32 = 42u; // the rect it morphs from: x, y (from the bounds' origin), width, height
+const ROW_MORPH_MASK: u32 = 46u; // morph radius, morph progress, mask alpha at start, at end
+const ROW_MASK: u32 = 50u; // mask start x, y, end x, y (from the bounds' origin)
+const ROW_GROUP: u32 = 54u; // group id, merge, member, members
 
 // Where the pyramid sits in the frame and how much of it holds the capture. For the build mode it describes the
 // level read.
@@ -62,75 +54,68 @@ const MATERIAL_TIER_FULL: u32 = 2u;
 // The light every pane shares (the source's default `lightDir`).
 const LIGHT_DIRECTION: vec2<f32> = vec2<f32>(-0.5, -0.86);
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+// How far the glow's colour spreads across the rim (the source's default `uSpectrum`).
+const GLOW_SPECTRUM: f32 = 0.4;
+const MAX_GROUP_MEMBERS: u32 = 16u;
+
+// Four words of a record from an even word: both transports hand over the records as 16-byte texels
+// (`backdrop_texel`), and a record starts on a texel or half way into one.
+fn backdrop_words(instance: u32, row: u32) -> vec4<u32> {
+    let word = instance * BACKDROP_WORDS + row;
+    let a = backdrop_texel(word / 4u);
+    if (word % 4u == 0u) {
+        return a;
+    }
+    let b = backdrop_texel(word / 4u + 1u);
+    return vec4<u32>(a.z, a.w, b.x, b.y);
+}
+
+fn backdrop_row(instance: u32, row: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(backdrop_words(instance, row));
+}
+
+// A member's shape: its bounds as origin and size, and its radii, part of the way from the rect it morphs from.
+struct MemberShape {
+    bounds: vec4<f32>,
+    radii: vec4<f32>,
+}
+
+fn member_shape(instance: u32) -> MemberShape {
+    let bounds = backdrop_row(instance, ROW_BOUNDS);
+    let radii = backdrop_row(instance, ROW_RADII);
+    let morph = backdrop_row(instance, ROW_MORPH);
+    let morph_mask = backdrop_row(instance, ROW_MORPH_MASK);
+    let t = clamp(morph_mask.y, 0.0, 1.0);
+    let start = vec4<f32>(bounds.xy + morph.xy, morph.zw);
+    return MemberShape(mix(start, bounds, t), mix(vec4<f32>(morph_mask.x), radii, t));
+}
 
 struct BackdropVarying {
     @builtin(position) position: vec4<f32>,
-    // Centre and half size of the pane.
-    @location(0) @interpolate(flat) rect: vec4<f32>,
-    @location(1) @interpolate(flat) radii: vec4<f32>,
-    @location(2) @interpolate(flat) shape: vec4<f32>,
-    @location(3) @interpolate(flat) optics: vec4<f32>,
-    @location(4) @interpolate(flat) show: vec4<f32>,
-    @location(5) @interpolate(flat) finish: vec4<f32>,
-    @location(6) @interpolate(flat) tint: vec4<f32>,
-    // The tier in the low half, the corner shape in the high half, as `Backdrop` holds them.
-    @location(7) @interpolate(flat) tier_shape: u32,
-}
-
-fn row(r: MaterialRow) -> vec4<f32> {
-    return vec4<f32>(r.x, r.y, r.z, r.w);
-}
-
-// Both transports hand over the records as 16-byte texels (`backdrop_texel`); a record is 38 words from word
-// `instance_id * 38`, so it starts on a texel or half way into one.
-fn load_backdrop(instance_id: u32) -> Backdrop {
-    let first = instance_id * 38u;
-    var texels: array<vec4<u32>, 11>;
-    for (var i = 0u; i < 11u; i++) {
-        texels[i] = backdrop_texel(first / 4u + i);
-    }
-    var w: array<u32, 38>;
-    for (var n = 0u; n < 38u; n++) {
-        let word = first % 4u + n;
-        w[n] = texels[word / 4u][word % 4u];
-    }
-    var f: array<f32, 38>;
-    for (var n = 0u; n < 38u; n++) {
-        f[n] = bitcast<f32>(w[n]);
-    }
-    return Backdrop(
-        w[0],
-        w[1],
-        Bounds(vec2<f32>(f[2], f[3]), vec2<f32>(f[4], f[5])),
-        Bounds(vec2<f32>(f[6], f[7]), vec2<f32>(f[8], f[9])),
-        Corners(f[10], f[11], f[12], f[13]),
-        MaterialRow(f[14], f[15], f[16], f[17]),
-        MaterialRow(f[18], f[19], f[20], f[21]),
-        MaterialRow(f[22], f[23], f[24], f[25]),
-        MaterialRow(f[26], f[27], f[28], f[29]),
-        Hsla(f[30], f[31], f[32], f[33]),
-        Hsla(f[34], f[35], f[36], f[37]),
-    );
+    // The first member of its group, how many there are, and this instance.
+    @location(0) @interpolate(flat) group: vec3<u32>,
+    @location(1) @interpolate(flat) merge: f32,
+    @location(2) @interpolate(flat) tier: u32,
 }
 
 @vertex
 fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BackdropVarying {
-    let backdrop = load_backdrop(instance_id);
+    let head = backdrop_words(instance_id, ROW_HEAD);
+    let mask = backdrop_row(instance_id, ROW_CONTENT_MASK);
+    let group = backdrop_words(instance_id, ROW_GROUP);
+    let merge = bitcast<f32>(group.y);
+    let shape = member_shape(instance_id);
+    // Its shape, grown by a pixel of edge and by how far the union of n members can bulge past the nearest: merge × ln n.
+    let grow = merge * log(f32(max(group.w, 1u))) + 1.0;
+    let area = Bounds(shape.bounds.xy - grow, shape.bounds.zw + 2.0 * grow);
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+    let clipped = clip_to_mask(unit_vertex, area, Bounds(mask.xy, mask.zw));
 
     var out = BackdropVarying();
     out.position = to_device_position_impl(clipped.position);
-    let half_size = backdrop.bounds.size * 0.5;
-    out.rect = vec4<f32>(backdrop.bounds.origin + half_size, half_size);
-    let r = backdrop.corner_radii;
-    out.radii = vec4<f32>(r.top_left, r.top_right, r.bottom_right, r.bottom_left);
-    out.shape = row(backdrop.shape);
-    out.optics = row(backdrop.optics);
-    out.show = row(backdrop.show);
-    out.finish = row(backdrop.finish);
-    out.tint = hsla_to_rgba(backdrop.tint);
-    out.tier_shape = backdrop.tier_shape;
+    out.group = vec3<u32>(instance_id - group.z, min(group.w, MAX_GROUP_MEMBERS), instance_id);
+    out.merge = merge;
+    out.tier = head.y & 0xffffu;
     return out;
 }
 
@@ -206,47 +191,117 @@ fn back(q: vec2<f32>, blur: f32, grain: f32, px: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let p = input.position.xy;
-    let local = p - input.rect.xy;
-    let radius = pick_corner_radius(local, Corners(input.radii.x, input.radii.y, input.radii.z, input.radii.w));
-    let dg = sdg_box(local, input.rect.zw, radius, input.tier_shape >> 16u);
-    let d = dg.x;
-    let g = dg.yz;
+    let first = input.group.x;
+    let members = input.group.y;
+
+    // The source's `field` in one pass: every member's distance, and a smooth union whose weights blend the
+    // gradients (exact for this union) and the materials, so merged members share one surface and one finish. The
+    // weights are kept relative to the nearest member so far and rescaled when a nearer one comes. A member's glow
+    // lights the whole surface.
+    let k_merge = max(input.merge, 0.01);
+    var dmin = 1e5;
+    var nearest = 0u;
+    var sum = 0.0;
+    var g = vec2<f32>(0.0);
+    var shape_row = vec4<f32>(0.0);
+    var optics = vec4<f32>(0.0);
+    var show = vec4<f32>(0.0);
+    var finish = vec4<f32>(0.0);
+    var tint = vec3<f32>(0.0);
+    var shown = 0.0;
+    var bloom = 0.0;
+    for (var k = 0u; k < members; k++) {
+        let j = first + k;
+        let shape = member_shape(j);
+        let half_size = shape.bounds.zw * 0.5;
+        let local = p - shape.bounds.xy - half_size;
+        let radius = pick_corner_radius(local, Corners(shape.radii.x, shape.radii.y, shape.radii.z, shape.radii.w));
+        let dg = sdg_box(local, half_size, radius, backdrop_words(j, ROW_HEAD).y >> 16u);
+        let origin = backdrop_row(j, ROW_BOUNDS).xy;
+        let glow = backdrop_row(j, ROW_GLOW);
+        let r = p - origin - glow.xy;
+        bloom += glow.w * exp(-dot(r, r) / (2.0 * max(glow.z * glow.z, 1.0)));
+        if (dg.x < dmin) {
+            let rescale = exp(-(dmin - dg.x) / k_merge);
+            sum *= rescale;
+            g *= rescale;
+            shape_row *= rescale;
+            optics *= rescale;
+            show *= rescale;
+            finish *= rescale;
+            tint *= rescale;
+            shown *= rescale;
+            dmin = dg.x;
+            nearest = k;
+        }
+        let w = exp(-(dg.x - dmin) / k_merge);
+        if (w < 1e-4) {
+            continue;
+        }
+        sum += w;
+        g += w * dg.yz;
+        shape_row += w * backdrop_row(j, ROW_SHAPE);
+        optics += w * backdrop_row(j, ROW_OPTICS);
+        show += w * backdrop_row(j, ROW_SHOW);
+        finish += w * backdrop_row(j, ROW_FINISH);
+        let hsla = backdrop_row(j, ROW_TINT);
+        tint += w * hsla_to_rgba(Hsla(hsla.x, hsla.y, hsla.z, hsla.w)).rgb;
+        // The mask: how much of the material shows along its gradient.
+        let alphas = backdrop_row(j, ROW_MORPH_MASK).zw;
+        let ends = backdrop_row(j, ROW_MASK);
+        let along = ends.zw - ends.xy;
+        let t = clamp(dot(p - origin - ends.xy, along) / max(dot(along, along), 1e-4), 0.0, 1.0);
+        shown += w * mix(alphas.x, alphas.y, t);
+    }
+    // This instance draws only the pixels it is nearest (the first nearest on a tie), so a group draws each pixel
+    // once.
+    if (first + nearest != input.group.z) {
+        return vec4<f32>(0.0);
+    }
+    shape_row /= sum;
+    optics /= sum;
+    show /= sum;
+    finish /= sum;
+    tint /= sum;
+    shown /= sum;
+    g /= max(length(g), 1e-4);
+    let d = dmin - k_merge * log(sum);
     let cov = clamp(0.5 - d, 0.0, 1.0);
     if (cov <= 0.0) {
         return vec4<f32>(0.0);
     }
 
-    let bezel = input.shape.x;
-    let curve = input.shape.y;
-    let depth = input.shape.z;
-    let soft = input.shape.w;
-    let ior = input.optics.x;
-    let dispersion = input.optics.y;
-    let gap = input.optics.z;
-    let frost = input.optics.w;
-    let milk = input.show.x;
-    let stain = input.show.y;
-    let saturation = input.show.z;
-    let luminosity = input.show.w;
-    let grain = input.finish.x;
-    let edge = input.finish.y;
-    let shine = input.finish.z;
-    let opacity = input.finish.w;
-    let tint = input.tint.rgb;
+    let bezel = shape_row.x;
+    let curve = shape_row.y;
+    let depth = shape_row.z;
+    let soft = shape_row.w;
+    let ior = optics.x;
+    let dispersion = optics.y;
+    let gap = optics.z;
+    // The mask shrinks the frost with what shows, so its fade is a progressive blur.
+    let frost = optics.w * shown;
+    let milk = show.x;
+    let stain = show.y;
+    let saturation = show.z;
+    let luminosity = show.w;
+    let grain = finish.x;
+    let edge = finish.y;
+    let shine = finish.z;
+    let opacity = finish.w * shown;
 
+    let s = max(-d, 0.0);
+    let bz = max(bezel, 1.0);
+    let t = clamp(s / bz, 0.0, 1.0);
+    let u = 1.0 - t;
     var offset_r = vec2<f32>(0.0);
     var offset_g = vec2<f32>(0.0);
     var offset_b = vec2<f32>(0.0);
     var dim = 0.0;
     var add = vec3<f32>(0.0);
-    if ((input.tier_shape & 0xffffu) == MATERIAL_TIER_FULL) {
+    if (input.tier == MATERIAL_TIER_FULL) {
         // Height profile across the bezel, flat beyond it. A circular arc meets the flat top abruptly and bends
         // light across its whole width. A squircle, y = (1 - (1 - x)^4)^(1/4), stays nearly flat for most of the
         // bezel and turns only at the very edge, so the lensing reads as a thin line.
-        let s = max(-d, 0.0);
-        let bz = max(bezel, 1.0);
-        let t = clamp(s / bz, 0.0, 1.0);
-        let u = 1.0 - t;
         let kk = max(curve, 1.002);
         let root = sqrt(kk * kk - u * u);
         let sq = pow(max(1.0 - u * u * u * u, 1e-4), 0.25);
@@ -280,6 +335,10 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
         let fresnel = rim * rim * rim * 0.3;
         add = vec3<f32>(shine * (sp * mix(0.9, 0.22, soft) + line * 0.55 + fresnel * mix(1.0, 0.35, soft)));
     }
+    // Light inside the glass (the source's tap pulse): it blooms from the press point and leaves through the
+    // bezel, the rim taking the most of it, red at its outer edge and blue at its inner.
+    let rim_light = vec3<f32>(pow(u, 2.0 - 0.9 * GLOW_SPECTRUM), u * u, pow(u, 2.0 + 0.9 * GLOW_SPECTRUM));
+    add += bloom * (0.2 + 0.75 * rim_light);
 
     var c: vec3<f32>;
     if (all(offset_r == offset_b)) {

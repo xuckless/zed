@@ -216,6 +216,8 @@ impl DevicePaintTransform {
                 backdrop.content_mask = self.mask(backdrop.content_mask);
                 backdrop.corner_radii = self.corners(backdrop.corner_radii);
                 backdrop.material = backdrop.material.scale(self.length(ScaledPixels(1.)).0);
+                backdrop.group.bounds = self.bounds(backdrop.group.bounds);
+                backdrop.group.merge = self.length(backdrop.group.merge);
             }
             Primitive::CustomMaterial(material) => {
                 let factor = self.length(ScaledPixels(1.)).0;

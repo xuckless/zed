@@ -28,7 +28,9 @@ use crate::{
     WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
-use crate::{Backdrop, CornerShape, MaterialTier, PaintBackdrop, PaintCustomMaterial};
+use crate::{
+    Backdrop, BackdropGroup, CornerShape, MaterialTier, PaintBackdrop, PaintCustomMaterial,
+};
 use crate::gestures::{
     BackGestureSource, PanAxes, PinchArena, PinchChange, RecognizedTouchGesture,
     TouchGestureRecognizer,
@@ -1516,6 +1518,8 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    /// The backdrop group that backdrops painted now join (`with_backdrop_group`).
+    backdrop_group: BackdropGroup,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2833,6 +2837,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            backdrop_group: BackdropGroup::NONE,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -5891,6 +5896,7 @@ impl Window {
                     material: material
                         .opacity(material.opacity * opacity)
                         .scale(scale_factor),
+                    group: self.backdrop_group,
                 })
             }
             Backdrop::Custom(material) => {
@@ -5909,6 +5915,29 @@ impl Window {
                 })
             }
         }
+    }
+
+    /// Paints `f` with the backdrops it paints merged into one glass ([`BackdropGroup`]) over `bounds`, flowing
+    /// together within `merge`; `None` paints `f` as it is. A group inside a group starts a new one.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_backdrop_group<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        merge: Option<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(merge) = merge else {
+            return f(self);
+        };
+        let group = BackdropGroup::new(
+            self.snap_bounds(bounds),
+            ScaledPixels(merge.0 * self.scale_factor()),
+        );
+        let previous = std::mem::replace(&mut self.backdrop_group, group);
+        let result = f(self);
+        self.backdrop_group = previous;
+        result
     }
 
     /// How much of a backdrop material this window draws ([`crate::tier`]): from its renderer's GPU tier, the app's

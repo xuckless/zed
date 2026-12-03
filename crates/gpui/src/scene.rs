@@ -75,6 +75,9 @@ pub struct Scene {
     /// The clipped bounds of the native views painted so far, so a backdrop
     /// painted over one can draw solid: the renderer can't read the view.
     native_view_bounds: Vec<Bounds<ScaledPixels>>,
+    /// The draw order each backdrop group took with its first member; every later member shares it, so a group is
+    /// one batch (patch 0158).
+    backdrop_group_orders: Vec<(u32, DrawOrder)>,
     /// Whether the window has native views attached, shown or not. A renderer keeps
     /// what showing one needs (a blending alpha mode, its hole pipeline) while this is
     /// true, so a view that hides and shows again rebuilds nothing.
@@ -105,6 +108,7 @@ impl Scene {
         self.backdrops.clear();
         self.custom_materials.clear();
         self.native_view_bounds.clear();
+        self.backdrop_group_orders.clear();
         self.animations.clear();
         self.paint_animations.clear();
     }
@@ -239,12 +243,40 @@ impl Scene {
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
-        let order = self
-            .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
+        let group = match primitives.as_slice() {
+            [Primitive::Backdrop(backdrop)] => backdrop.group.id,
+            _ => 0,
+        };
+        let order = self.draw_order(group, bounds, max_kind, max_shared_kind);
         for primitive in primitives {
             self.push_primitive(primitive, order);
         }
+    }
+
+    /// A draw order for primitives over `bounds`. Every member of a backdrop group (`group` not 0) takes the order
+    /// its first member took over the whole group's bounds, so the members are drawn as one batch beneath what was
+    /// painted after the first of them.
+    fn draw_order(
+        &mut self,
+        group: u32,
+        bounds: Bounds<ScaledPixels>,
+        max_kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> DrawOrder {
+        if let Some(&(_, order)) = self
+            .backdrop_group_orders
+            .iter()
+            .find(|(id, _)| group != 0 && *id == group)
+        {
+            return order;
+        }
+        let order = self
+            .primitive_bounds
+            .insert(bounds, max_kind, max_shared_kind);
+        if group != 0 {
+            self.backdrop_group_orders.push((group, order));
+        }
+        order
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -301,9 +333,11 @@ impl Scene {
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(order_bounds, kind, kind.max_shared_kind());
+            let group = match &primitive {
+                Primitive::Backdrop(backdrop) => backdrop.group.id,
+                _ => 0,
+            };
+            let order = self.draw_order(group, order_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -391,7 +425,10 @@ impl Scene {
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
-        self.backdrops.sort_by_key(|backdrop| backdrop.order);
+        // A group's members share an order; side by side, they are one range of the batch.
+        self.backdrops
+            .sort_by_key(|backdrop| (backdrop.order, backdrop.group.id));
+        crate::number_group_members(&mut self.backdrops);
         // Within a draw order, one batch per shader.
         sort_in_place(&mut self.custom_materials, keys, |material| {
             (material.order, material.material.shader.0 as u32)
@@ -672,7 +709,7 @@ impl Primitive {
     /// and for a backdrop also what it reads, which must be drawn before it.
     fn order_bounds(&self) -> Bounds<ScaledPixels> {
         match self {
-            Primitive::Backdrop(backdrop) => backdrop.reach_bounds(),
+            Primitive::Backdrop(backdrop) => backdrop.order_bounds(),
             Primitive::CustomMaterial(material) => material.reach_bounds(),
             _ => self.clipped_bounds(),
         }
@@ -1673,6 +1710,8 @@ mod tests {
         Backdrop(f32, f32),
         /// A backdrop the window draws at the Solid tier.
         SolidBackdrop(f32),
+        /// A frost 8 backdrop in the group over x 0 to 60.
+        Grouped(f32),
         PushLayer,
         PopLayer,
     }
@@ -1686,6 +1725,7 @@ mod tests {
             content_mask: ContentMask { bounds: square(x) },
             corner_radii: Corners::default(),
             material: crate::BackdropMaterial::frosted(frost),
+            group: crate::BackdropGroup::NONE,
         }
     }
 
@@ -1705,6 +1745,16 @@ mod tests {
                 scene.insert_primitive(backdrop(x, frost, MaterialTier::Full))
             }
             Paint::SolidBackdrop(x) => scene.insert_primitive(backdrop(x, 0., MaterialTier::Solid)),
+            Paint::Grouped(x) => scene.insert_primitive(PaintBackdrop {
+                group: crate::BackdropGroup::new(
+                    Bounds::new(
+                        point(ScaledPixels(0.), ScaledPixels(0.)),
+                        size(ScaledPixels(60.), ScaledPixels(10.)),
+                    ),
+                    ScaledPixels(1.),
+                ),
+                ..backdrop(x, 8., MaterialTier::Full)
+            }),
             Paint::PushLayer => scene.push_layer(),
             Paint::PopLayer => scene.pop_layer(),
         }
@@ -1796,6 +1846,26 @@ mod tests {
                 "a solid backdrop is its fallback quad, ordered as a quad",
                 &[Underline(0.), SolidBackdrop(0.), Underline(0.)],
                 &["underlines (1)", "quads (1)", "underlines (1)"],
+            ),
+            (
+                "without a group, a label on one pane splits it from the next",
+                &[Backdrop(0., 8.), Quad(12.), Backdrop(20., 8.)],
+                &["backdrops (1)", "quads (1)", "backdrops (1)"],
+            ),
+            (
+                "a group's members are one batch beneath what is painted after the first",
+                &[Grouped(0.), Quad(12.), Grouped(20.)],
+                &["backdrops (2)", "quads (1)"],
+            ),
+            (
+                "what is painted before a group's first member is beneath the group",
+                &[Quad(30.), Grouped(0.), Grouped(20.)],
+                &["quads (1)", "backdrops (2)"],
+            ),
+            (
+                "a group painted in a layer",
+                &[PushLayer, Grouped(0.), Quad(12.), Grouped(20.), PopLayer],
+                &["backdrops (2)", "quads (1)"],
             ),
         ];
         for (name, paints, expected) in rows {

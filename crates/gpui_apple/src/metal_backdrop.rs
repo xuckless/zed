@@ -511,7 +511,7 @@ fn draw_materials(
     uniforms: &BackdropUniforms,
     backdrops: Range<usize>,
 ) {
-    // SAFETY: the scene's backdrops were written to `instances` with the shader's layout (152-byte rows, checked
+    // SAFETY: the scene's backdrops were written to `instances` with the shader's layout (248-byte rows, checked
     // by the tests), the uniforms are copied by Metal, and the pyramid lives in the renderer past the frame.
     unsafe {
         encoder.setVertexBuffer_offset_atIndex(

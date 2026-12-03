@@ -80,6 +80,7 @@ pub fn golden_backdrop(material: BackdropMaterial, tier: MaterialTier) -> PaintB
         },
         corner_radii: Corners::all(ScaledPixels(16.)),
         material,
+        group: crate::BackdropGroup::NONE,
     }
 }
 
@@ -168,7 +169,17 @@ pub fn golden_rows() -> Vec<(&'static str, Scene)> {
     use MaterialTier::{Blur, Full};
     let tint_dark = hsla(0.62, 0.5, 0.12, 1.);
     let tint_warm = hsla(0.08, 0.9, 0.6, 1.);
-    let rows: [(&'static str, BackdropMaterial, MaterialTier); 11] = [
+    let morph = |progress: f32| {
+        BackdropMaterial::glass().morph_from(
+            crate::bounds(
+                point(crate::px(-20.), crate::px(50.)),
+                size(crate::px(30.), crate::px(30.)),
+            ),
+            crate::px(15.),
+            progress,
+        )
+    };
+    let rows: [(&'static str, BackdropMaterial, MaterialTier); 17] = [
         ("frost", BackdropMaterial::frosted(12.), Full),
         ("clear", BackdropMaterial::clear(), Full),
         (
@@ -211,6 +222,38 @@ pub fn golden_rows() -> Vec<(&'static str, Scene)> {
         ("glass", BackdropMaterial::glass(), Full),
         ("glass-blur-tier", BackdropMaterial::glass(), Blur),
         ("corners", BackdropMaterial::glass(), Full),
+        // Patch 0158.
+        (
+            "glow",
+            BackdropMaterial::glass().glow_at(
+                point(crate::px(30.), crate::px(20.)),
+                crate::px(30.),
+                1.5,
+            ),
+            Full,
+        ),
+        (
+            "mask",
+            BackdropMaterial::frosted(12.).mask(
+                point(crate::px(0.), crate::px(0.)),
+                point(crate::px(0.), crate::px(70.)),
+                1.,
+                0.,
+            ),
+            Full,
+        ),
+        ("morph-0", morph(0.), Full),
+        ("morph-half", morph(0.5), Full),
+        ("morph-1", morph(1.), Full),
+        (
+            "glow-blur-tier",
+            BackdropMaterial::glass().glow_at(
+                point(crate::px(30.), crate::px(20.)),
+                crate::px(30.),
+                1.5,
+            ),
+            Blur,
+        ),
     ];
     let mut scenes: Vec<(&'static str, Scene)> = rows
         .into_iter()
@@ -284,7 +327,26 @@ pub fn golden_rows() -> Vec<(&'static str, Scene)> {
             )],
         ),
     ));
+    scenes.push(("group-merge", golden_group_scene(10.)));
     scenes
+}
+
+/// Two panes 8 px apart in one backdrop group merging within `merge` device pixels (patch 0158): one batch, one
+/// surface bridging the gap.
+pub fn golden_group_scene(merge: f32) -> Scene {
+    let group = crate::BackdropGroup::new(bounds(20., 30., 120., 60.), ScaledPixels(merge));
+    let mut scene = Scene::default();
+    paint_backdrop(&mut scene);
+    for x in [20., 84.] {
+        scene.insert_primitive(PaintBackdrop {
+            bounds: bounds(x, 30., 56., 60.),
+            corner_radii: Corners::all(ScaledPixels(20.)),
+            group,
+            ..golden_backdrop(BackdropMaterial::glass().frost(4.), MaterialTier::Full)
+        });
+    }
+    scene.finish();
+    scene
 }
 
 /// How far a render is from its golden.
@@ -411,12 +473,15 @@ mod tests {
     }
 
     #[test]
-    fn every_material_row_holds_one_backdrop() {
-        // The corner rows draw quads and shadows only; every other row is one pane.
+    fn every_material_row_draws_its_glass_in_one_batch() {
+        // The corner rows draw quads and shadows only; every other row's glass is one batch.
         let corner_rows = ["continuous-quad", "continuous-shadow"];
         for (name, scene) in golden_rows() {
-            let expected = usize::from(!corner_rows.contains(&name));
-            assert_eq!(scene.backdrops.len(), expected, "{name}");
+            let batches = scene
+                .batches()
+                .filter(|batch| matches!(batch, crate::PrimitiveBatch::Backdrops(_)))
+                .count();
+            assert_eq!(batches, usize::from(!corner_rows.contains(&name)), "{name}");
         }
     }
 }

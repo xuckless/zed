@@ -4,9 +4,13 @@
 //! `pane()` defaults, `widgets.ts`'s `GLASS` house finish); the Parallax owner's own code, contributed under
 //! Apache-2.0. The renderers draw them (one patch per backend); this module holds the data, the tier table that
 //! picks how much of a material a window draws, and the primitive the scene hands to the renderers.
+//!
+//! Glow, morph, the blur mask and groups (patch 0158) port the source's pulses and held-touch light (`hit`), its
+//! `uMorph` and its smooth union of panes (`field`, `uMerge`).
 
 use crate::{
-    Bounds, ContentMask, Corners, DrawOrder, Edges, Hsla, Primitive, Quad, ScaledPixels, hsla,
+    Bounds, ContentMask, Corners, DrawOrder, Edges, Hsla, Pixels, Point, Primitive, Quad,
+    ScaledPixels, hsla,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -15,8 +19,9 @@ use std::time::Duration;
 /// The glass material a renderer draws from what is behind an element: blur, refraction at a curved bezel, tint and
 /// rim light.
 ///
-/// Lengths are logical pixels. The fields are four rows of four (the order the shaders read them) plus two colours;
-/// build one from [`BackdropMaterial::glass`], [`BackdropMaterial::clear`] or [`BackdropMaterial::frosted`] and
+/// Lengths are logical pixels; positions (`glow_*`, `morph_*`, `mask_*`) are from the element's top-left corner.
+/// The fields are four rows of four (the order the shaders read them), two colours, then four more rows; build one
+/// from [`BackdropMaterial::glass`], [`BackdropMaterial::clear`] or [`BackdropMaterial::frosted`] and
 /// change fields with the setters of the same name.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -64,6 +69,41 @@ pub struct BackdropMaterial {
     pub tint: Hsla,
     /// What the Solid tier draws instead ([`MaterialTier::Solid`]), and what a look gives for reduced transparency.
     pub fallback: Hsla,
+    // Row 6: glow, light from within (the source's pulses and held touch). Its press motion drives it.
+    /// Where the light enters, from the element's left edge.
+    pub glow_x: f32,
+    /// Where the light enters, from the element's top edge.
+    pub glow_y: f32,
+    /// How far the light spreads: the radius of its bloom.
+    pub glow_radius: f32,
+    /// How bright the light is: 0 none, 1 a firm tap. The rim takes the most of it.
+    pub glow: f32,
+    // Rows 7 and 8: morph, the shape grows out of another rect (a menu out of its button).
+    /// Left of the rect the shape morphs from, from the element's left edge.
+    pub morph_x: f32,
+    /// Top of the rect the shape morphs from, from the element's top edge.
+    pub morph_y: f32,
+    /// Width of the rect the shape morphs from.
+    pub morph_width: f32,
+    /// Height of the rect the shape morphs from.
+    pub morph_height: f32,
+    /// Corner radius of the rect the shape morphs from.
+    pub morph_radius: f32,
+    /// Progress from the `morph_*` rect (0) to the element's own bounds and radii (1, the default).
+    pub morph: f32,
+    // Rows 8 and 9: the blur mask, a linear gradient over how much of the material shows (scroll edge effects).
+    /// How much of the material shows at `mask_start_*`: 1 all, 0 none (the backdrop shows sharp).
+    pub mask_start: f32,
+    /// How much of the material shows at `mask_end_*`.
+    pub mask_end: f32,
+    /// Where the gradient starts, from the element's left edge.
+    pub mask_start_x: f32,
+    /// Where the gradient starts, from the element's top edge.
+    pub mask_start_y: f32,
+    /// Where the gradient ends, from the element's left edge.
+    pub mask_end_x: f32,
+    /// Where the gradient ends, from the element's top edge.
+    pub mask_end_y: f32,
 }
 
 /// One `const fn` setter per field, so a look's material rows stay `const`. Add a row per new field.
@@ -100,6 +140,22 @@ impl BackdropMaterial {
         opacity: 1.,
         tint: hsla(0., 0., 1., 1.),
         fallback: hsla(0., 0., 0.96, 0.92),
+        glow_x: 0.,
+        glow_y: 0.,
+        glow_radius: 0.,
+        glow: 0.,
+        morph_x: 0.,
+        morph_y: 0.,
+        morph_width: 0.,
+        morph_height: 0.,
+        morph_radius: 0.,
+        morph: 1.,
+        mask_start: 1.,
+        mask_end: 1.,
+        mask_start_x: 0.,
+        mask_start_y: 0.,
+        mask_end_x: 0.,
+        mask_end_y: 0.,
     };
 
     /// The house finish (`widgets.ts`'s `GLASS`): a thin squircle bezel over frosted, milky, vivid glass.
@@ -141,6 +197,48 @@ impl BackdropMaterial {
         milk: f32, stain: f32, saturation: f32, luminosity: f32,
         grain: f32, edge: f32, shine: f32, opacity: f32,
         tint: Hsla, fallback: Hsla,
+        glow_x: f32, glow_y: f32, glow_radius: f32, glow: f32,
+        morph_x: f32, morph_y: f32, morph_width: f32, morph_height: f32,
+        morph_radius: f32, morph: f32, mask_start: f32, mask_end: f32,
+        mask_start_x: f32, mask_start_y: f32, mask_end_x: f32, mask_end_y: f32,
+    }
+
+    /// Light from within, entering at `at` (from the element's top-left corner) and spreading `radius`, at
+    /// `intensity`. A press's motion drives it: see docs/material-glow.md for the source's tap and held-touch curves.
+    pub const fn glow_at(self, at: Point<Pixels>, radius: Pixels, intensity: f32) -> Self {
+        self.glow_x(at.x.0)
+            .glow_y(at.y.0)
+            .glow_radius(radius.0)
+            .glow(intensity)
+    }
+
+    /// The shape at `progress` from `from` (a rect from the element's top-left corner, with one corner radius) to the
+    /// element's own bounds and radii. Inside a backdrop group the moving shape merges with its neighbours.
+    pub const fn morph_from(self, from: Bounds<Pixels>, radius: Pixels, progress: f32) -> Self {
+        self.morph_x(from.origin.x.0)
+            .morph_y(from.origin.y.0)
+            .morph_width(from.size.width.0)
+            .morph_height(from.size.height.0)
+            .morph_radius(radius.0)
+            .morph(progress)
+    }
+
+    /// A linear gradient over how much of the material shows, from `start_alpha` at `start` to `end_alpha` at `end`
+    /// (both from the element's top-left corner): the blur fades out toward the sharp backdrop, as a scroll edge does
+    /// under a bar. Frost shrinks with it, so the fade is a progressive blur.
+    pub const fn mask(
+        self,
+        start: Point<Pixels>,
+        end: Point<Pixels>,
+        start_alpha: f32,
+        end_alpha: f32,
+    ) -> Self {
+        self.mask_start_x(start.x.0)
+            .mask_start_y(start.y.0)
+            .mask_end_x(end.x.0)
+            .mask_end_y(end.y.0)
+            .mask_start(start_alpha)
+            .mask_end(end_alpha)
     }
 
     /// How far outside its bounds the material reads the backdrop, in its own units: the blur radius plus the
@@ -149,13 +247,25 @@ impl BackdropMaterial {
         self.frost + self.depth + self.gap
     }
 
-    /// The material with its lengths in device pixels.
+    /// The material with its lengths and positions in device pixels.
     pub(crate) fn scale(self, factor: f32) -> Self {
         Self {
             bezel: self.bezel * factor,
             depth: self.depth * factor,
             gap: self.gap * factor,
             frost: self.frost * factor,
+            glow_x: self.glow_x * factor,
+            glow_y: self.glow_y * factor,
+            glow_radius: self.glow_radius * factor,
+            morph_x: self.morph_x * factor,
+            morph_y: self.morph_y * factor,
+            morph_width: self.morph_width * factor,
+            morph_height: self.morph_height * factor,
+            morph_radius: self.morph_radius * factor,
+            mask_start_x: self.mask_start_x * factor,
+            mask_start_y: self.mask_start_y * factor,
+            mask_end_x: self.mask_end_x * factor,
+            mask_end_y: self.mask_end_y * factor,
             ..self
         }
     }
@@ -378,6 +488,104 @@ impl MaterialGovernor {
     }
 }
 
+/// Backdrops painted inside one element that merge into one piece of glass ([`crate::Styled::backdrop_group`]): their
+/// shapes join as one smooth-union field, so they flow together as they near, and they share one capture and one
+/// draw. Inside a group, every member's glass is drawn beneath what the group's children paint after the first
+/// member, as a glass container does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct BackdropGroup {
+    /// The same for every member of a group, from its bounds and merge; 0 for a backdrop in no group.
+    pub id: u32,
+    /// How close members come before they flow together (the source's `uMerge`).
+    pub merge: ScaledPixels,
+    /// This backdrop's place among the members it merges with, in the scene's backdrops. The scene sets it when
+    /// the frame is finished ([`number_group_members`]).
+    pub member: u32,
+    /// How many members it merges with, itself included: at most [`MAX_GROUP_MEMBERS`]. Set with `member`.
+    pub members: u32,
+    /// The group element's bounds. The group is ordered among the scene's primitives as if it covered them.
+    pub bounds: Bounds<ScaledPixels>,
+}
+
+impl BackdropGroup {
+    /// No group: the backdrop is drawn alone.
+    pub const NONE: Self = Self {
+        id: 0,
+        merge: ScaledPixels(0.),
+        member: 0,
+        members: 1,
+        bounds: Bounds {
+            origin: Point {
+                x: ScaledPixels(0.),
+                y: ScaledPixels(0.),
+            },
+            size: crate::Size {
+                width: ScaledPixels(0.),
+                height: ScaledPixels(0.),
+            },
+        },
+    };
+
+    /// The group of an element at `bounds` whose members merge within `merge`. Its id hashes both, so a cached
+    /// view replays its members into the same group.
+    pub fn new(bounds: Bounds<ScaledPixels>, merge: ScaledPixels) -> Self {
+        // FNV-1a over the five numbers; 0 is kept for "no group".
+        let words = [
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+            merge.0,
+        ];
+        let id = words.iter().fold(0x811c_9dc5_u32, |hash, word| {
+            (hash ^ word.to_bits()).wrapping_mul(0x0100_0193)
+        });
+        Self {
+            id: id.max(1),
+            merge,
+            member: 0,
+            members: 1,
+            bounds,
+        }
+    }
+
+    /// How far the merged surface bulges past its members: the smooth union of up to 16 panes lies within
+    /// `merge * ln 16` (under 3 merges) of the nearest one.
+    pub fn bulge(&self) -> ScaledPixels {
+        match self.id {
+            0 => ScaledPixels(0.),
+            _ => ScaledPixels(self.merge.0 * 3.),
+        }
+    }
+}
+
+/// The most backdrops one smooth union merges (the source's `N`). A larger group merges in runs of this many.
+pub const MAX_GROUP_MEMBERS: u32 = 16;
+
+/// Numbers the members of each group in `backdrops` (sorted by draw order, then group): each learns its place in its
+/// run of members and the run's length, so a shader finds the others beside it. A backdrop in no group is a run of
+/// one.
+pub fn number_group_members(backdrops: &mut [PaintBackdrop]) {
+    let key = |backdrop: &PaintBackdrop| (backdrop.order, backdrop.group.id);
+    let mut start = 0;
+    while start < backdrops.len() {
+        let run = match backdrops[start].group.id {
+            0 => 1,
+            _ => backdrops[start..]
+                .iter()
+                .take_while(|backdrop| key(backdrop) == key(&backdrops[start]))
+                .count()
+                .min(MAX_GROUP_MEMBERS as usize),
+        };
+        for (member, backdrop) in backdrops[start..start + run].iter_mut().enumerate() {
+            backdrop.group.member = member as u32;
+            backdrop.group.members = run as u32;
+        }
+        start += run;
+    }
+}
+
 /// A backdrop material in the scene: the renderer draws `material` from what it drew before it in `bounds`.
 ///
 /// The scene never holds a Solid one: it inserts that as its fallback quad.
@@ -396,8 +604,10 @@ pub struct PaintBackdrop {
     pub content_mask: ContentMask<ScaledPixels>,
     /// The radii of its corners.
     pub corner_radii: Corners<ScaledPixels>,
-    /// The material, lengths in device pixels.
+    /// The material, lengths and positions in device pixels.
     pub material: BackdropMaterial,
+    /// The group it merges with, or [`BackdropGroup::NONE`].
+    pub group: BackdropGroup,
 }
 
 impl From<PaintBackdrop> for Primitive {
@@ -407,19 +617,68 @@ impl From<PaintBackdrop> for Primitive {
 }
 
 impl PaintBackdrop {
-    /// The bounds the material reads from: its bounds grown by its reach.
+    /// The shape drawn: the bounds and radii, or on the way there from the material's `morph_*` rect.
+    pub fn shape(&self) -> (Bounds<ScaledPixels>, Corners<ScaledPixels>) {
+        let m = &self.material;
+        let t = m.morph.clamp(0., 1.);
+        if t >= 1. {
+            return (self.bounds, self.corner_radii);
+        }
+        let lerp = |from: f32, to: f32| from + (to - from) * t;
+        let origin = self.bounds.origin;
+        let size = self.bounds.size;
+        let bounds = Bounds::new(
+            crate::point(
+                ScaledPixels(lerp(origin.x.0 + m.morph_x, origin.x.0)),
+                ScaledPixels(lerp(origin.y.0 + m.morph_y, origin.y.0)),
+            ),
+            crate::size(
+                ScaledPixels(lerp(m.morph_width, size.width.0)),
+                ScaledPixels(lerp(m.morph_height, size.height.0)),
+            ),
+        );
+        let radius = |to: ScaledPixels| ScaledPixels(lerp(m.morph_radius, to.0));
+        let r = self.corner_radii;
+        let radii = Corners {
+            top_left: radius(r.top_left),
+            top_right: radius(r.top_right),
+            bottom_right: radius(r.bottom_right),
+            bottom_left: radius(r.bottom_left),
+        };
+        (bounds, radii)
+    }
+
+    /// The bounds the material reads from and draws over: its shape (with the rect it morphs from) grown by its
+    /// reach, and by its group's bulge.
     pub fn reach_bounds(&self) -> Bounds<ScaledPixels> {
-        self.bounds.dilate(ScaledPixels(self.material.reach()))
+        let (shape, _) = self.shape();
+        shape
+            .union(&self.bounds)
+            .dilate(ScaledPixels(self.material.reach() + self.group.bulge().0))
+    }
+
+    /// The bounds the scene orders it by: its reach, and for a group member the whole group's.
+    pub(crate) fn order_bounds(&self) -> Bounds<ScaledPixels> {
+        match self.group.id {
+            0 => self.reach_bounds(),
+            _ => self.reach_bounds().union(
+                &self
+                    .group
+                    .bounds
+                    .dilate(ScaledPixels(self.material.reach() + self.group.bulge().0)),
+            ),
+        }
     }
 
     /// The plain quad the Solid tier draws instead.
     pub(crate) fn fallback_quad(&self) -> Quad {
+        let (bounds, corner_radii) = self.shape();
         Quad {
             order: self.order,
-            bounds: self.bounds,
+            bounds,
             content_mask: self.content_mask,
             background: self.material.fallback.opacity(self.material.opacity).into(),
-            corner_radii: self.corner_radii,
+            corner_radii,
             corner_shape: self.corner_shape,
             border_widths: Edges::default(),
             ..Quad::default()
@@ -669,36 +928,265 @@ mod tests {
     }
 
     #[test]
-    fn a_backdrop_reads_its_reach_around_its_bounds() {
-        let backdrop = PaintBackdrop {
+    fn glow_morph_and_mask_rows() {
+        use crate::{bounds as b, point as p, px, size as s};
+        // (name, material, [glow x y radius intensity, morph x y w h radius progress, mask a0 a1 x0 y0 x1 y1]).
+        let rows = [
+            (
+                "a material has no glow, no morph and no mask",
+                BackdropMaterial::glass(),
+                [
+                    0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 1., 1., 0., 0., 0., 0.,
+                ],
+            ),
+            (
+                "glow at a press point",
+                BackdropMaterial::glass().glow_at(p(px(10.), px(20.)), px(46.), 0.8),
+                [
+                    10., 20., 46., 0.8, 0., 0., 0., 0., 0., 1., 1., 1., 0., 0., 0., 0.,
+                ],
+            ),
+            (
+                "morph from a rect",
+                BackdropMaterial::glass().morph_from(
+                    b(p(px(-5.), px(-6.)), s(px(30.), px(20.))),
+                    px(10.),
+                    0.25,
+                ),
+                [
+                    0., 0., 0., 0., -5., -6., 30., 20., 10., 0.25, 1., 1., 0., 0., 0., 0.,
+                ],
+            ),
+            (
+                "a mask fading down a bar",
+                BackdropMaterial::frosted(8.).mask(p(px(0.), px(0.)), p(px(0.), px(44.)), 1., 0.),
+                [
+                    0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 1., 0., 0., 0., 0., 44.,
+                ],
+            ),
+            (
+                "scale converts positions, radii and lengths, not intensity, progress or alpha",
+                BackdropMaterial::glass()
+                    .glow_at(p(px(10.), px(20.)), px(46.), 0.8)
+                    .morph_from(b(p(px(-5.), px(-6.)), s(px(30.), px(20.))), px(10.), 0.25)
+                    .mask(p(px(1.), px(2.)), p(px(3.), px(4.)), 0.5, 0.)
+                    .scale(2.),
+                [
+                    20., 40., 92., 0.8, -10., -12., 60., 40., 20., 0.25, 0.5, 0., 2., 4., 6., 8.,
+                ],
+            ),
+        ];
+        for (name, m, expected) in rows {
+            let actual = [
+                m.glow_x,
+                m.glow_y,
+                m.glow_radius,
+                m.glow,
+                m.morph_x,
+                m.morph_y,
+                m.morph_width,
+                m.morph_height,
+                m.morph_radius,
+                m.morph,
+                m.mask_start,
+                m.mask_end,
+                m.mask_start_x,
+                m.mask_start_y,
+                m.mask_end_x,
+                m.mask_end_y,
+            ];
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(w), ScaledPixels(h)),
+        )
+    }
+
+    #[test]
+    fn a_backdrop_reads_its_reach_around_its_shape() {
+        // A 10 px pane at (50, 50) with frost 18 + depth 10 + gap 2 = reach 30.
+        let pane = PaintBackdrop {
             order: 0,
             tier: MaterialTier::Full,
             corner_shape: CornerShape::Circular,
-            bounds: Bounds::new(
-                point(ScaledPixels(50.), ScaledPixels(50.)),
-                size(ScaledPixels(10.), ScaledPixels(10.)),
+            bounds: rect(50., 50., 10., 10.),
+            content_mask: ContentMask::default(),
+            corner_radii: Corners::all(ScaledPixels(4.)),
+            material: BackdropMaterial::glass().gap(2.),
+            group: BackdropGroup::NONE,
+        };
+        let morphing = |progress: f32| PaintBackdrop {
+            material: pane.material.morph_from(
+                crate::bounds(
+                    crate::point(crate::px(-40.), crate::px(0.)),
+                    crate::size(crate::px(20.), crate::px(30.)),
+                ),
+                crate::px(10.),
+                progress,
             ),
+            ..pane
+        };
+        let grouped = PaintBackdrop {
+            group: BackdropGroup::new(rect(0., 0., 200., 100.), ScaledPixels(4.)),
+            ..pane
+        };
+        // (name, backdrop, its shape, its reach, the bounds the scene orders it by).
+        let rows = [
+            (
+                "alone, the reach around the bounds",
+                pane,
+                (rect(50., 50., 10., 10.), 4.),
+                rect(20., 20., 70., 70.),
+                rect(20., 20., 70., 70.),
+            ),
+            (
+                "at the start of a morph, the rect it grows from",
+                morphing(0.),
+                (rect(10., 50., 20., 30.), 10.),
+                rect(-20., 20., 110., 90.),
+                rect(-20., 20., 110., 90.),
+            ),
+            (
+                "half way through a morph",
+                morphing(0.5),
+                (rect(30., 50., 15., 20.), 7.),
+                rect(0., 20., 90., 80.),
+                rect(0., 20., 90., 80.),
+            ),
+            (
+                "a finished morph is its own shape",
+                morphing(1.),
+                (rect(50., 50., 10., 10.), 4.),
+                rect(20., 20., 70., 70.),
+                rect(20., 20., 70., 70.),
+            ),
+            (
+                "a group member reaches its bulge further and is ordered over the group",
+                grouped,
+                (rect(50., 50., 10., 10.), 4.),
+                rect(8., 8., 94., 94.),
+                rect(-42., -42., 284., 184.),
+            ),
+        ];
+        for (name, backdrop, (shape, radius), reach, order) in rows {
+            assert_eq!(
+                backdrop.shape(),
+                (shape, Corners::all(ScaledPixels(radius))),
+                "{name}"
+            );
+            assert_eq!(backdrop.reach_bounds(), reach, "{name}");
+            assert_eq!(backdrop.order_bounds(), order, "{name}");
+        }
+    }
+
+    #[test]
+    fn group_members_are_numbered_in_runs() {
+        let group = |id: u32| BackdropGroup {
+            id,
+            ..BackdropGroup::NONE
+        };
+        let backdrop = |order: u32, group: BackdropGroup| PaintBackdrop {
+            order,
+            tier: MaterialTier::Full,
+            corner_shape: CornerShape::Circular,
+            bounds: rect(0., 0., 10., 10.),
             content_mask: ContentMask::default(),
             corner_radii: Corners::default(),
-            material: BackdropMaterial::glass().gap(2.),
+            material: BackdropMaterial::glass(),
+            group,
         };
-        // frost 18 + depth 10 + gap 2.
-        assert_eq!(
-            backdrop.reach_bounds(),
-            Bounds::new(
-                point(ScaledPixels(20.), ScaledPixels(20.)),
-                size(ScaledPixels(70.), ScaledPixels(70.)),
-            )
-        );
+        // (name, (order, group id) per backdrop, (member, members) per backdrop).
+        let rows: &[(&str, &[(u32, u32)], &[(u32, u32)])] = &[
+            ("alone", &[(1, 0), (1, 0)], &[(0, 1), (0, 1)]),
+            (
+                "a group of three",
+                &[(1, 7), (1, 7), (1, 7)],
+                &[(0, 3), (1, 3), (2, 3)],
+            ),
+            (
+                "two groups and a pane between",
+                &[(1, 5), (1, 5), (1, 9), (2, 0), (2, 9), (2, 9)],
+                &[(0, 2), (1, 2), (0, 1), (0, 1), (0, 2), (1, 2)],
+            ),
+            (
+                "a group past the cap merges in runs",
+                &[(1, 3); 18],
+                &[
+                    (0, 16),
+                    (1, 16),
+                    (2, 16),
+                    (3, 16),
+                    (4, 16),
+                    (5, 16),
+                    (6, 16),
+                    (7, 16),
+                    (8, 16),
+                    (9, 16),
+                    (10, 16),
+                    (11, 16),
+                    (12, 16),
+                    (13, 16),
+                    (14, 16),
+                    (15, 16),
+                    (0, 2),
+                    (1, 2),
+                ],
+            ),
+        ];
+        for (name, input, expected) in rows {
+            let mut backdrops: Vec<_> = input
+                .iter()
+                .map(|&(order, id)| backdrop(order, group(id)))
+                .collect();
+            number_group_members(&mut backdrops);
+            let numbered: Vec<_> = backdrops
+                .iter()
+                .map(|backdrop| (backdrop.group.member, backdrop.group.members))
+                .collect();
+            assert_eq!(numbered, *expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_group_is_named_by_its_bounds_and_merge() {
+        let a = BackdropGroup::new(rect(0., 0., 100., 40.), ScaledPixels(8.));
+        let rows = [
+            ("the same group again", a, true),
+            (
+                "another place",
+                BackdropGroup::new(rect(0., 50., 100., 40.), ScaledPixels(8.)),
+                false,
+            ),
+            (
+                "another merge",
+                BackdropGroup::new(rect(0., 0., 100., 40.), ScaledPixels(9.)),
+                false,
+            ),
+            ("no group", BackdropGroup::NONE, false),
+        ];
+        assert_ne!(a.id, 0);
+        for (name, other, same) in rows {
+            assert_eq!(a.id == other.id, same, "{name}");
+        }
+        assert_eq!(a.bulge(), ScaledPixels(24.));
+        assert_eq!(BackdropGroup::NONE.bulge(), ScaledPixels(0.));
     }
 
     #[test]
     fn the_gpu_layout_is_rows_of_four() {
-        // Shaders read the material as six vec4 rows and the primitive at these offsets; a new field moves both.
-        assert_eq!(std::mem::size_of::<BackdropMaterial>(), 6 * 16);
+        // Shaders read the material as ten vec4 rows and the primitive at these offsets; a new field moves both.
+        assert_eq!(std::mem::size_of::<BackdropMaterial>(), 10 * 16);
         assert_eq!(std::mem::offset_of!(PaintBackdrop, bounds), 8);
         assert_eq!(std::mem::offset_of!(PaintBackdrop, material), 56);
-        assert_eq!(std::mem::size_of::<PaintBackdrop>(), 152);
+        assert_eq!(std::mem::offset_of!(BackdropMaterial, glow_x), 6 * 16);
+        assert_eq!(std::mem::offset_of!(BackdropMaterial, mask_start_x), 9 * 16);
+        assert_eq!(std::mem::offset_of!(PaintBackdrop, group), 216);
+        assert_eq!(std::mem::offset_of!(BackdropGroup, members), 12);
+        assert_eq!(std::mem::size_of::<PaintBackdrop>(), 248);
     }
 
     /// A 20 px element with the house glass behind it, at an opacity.
