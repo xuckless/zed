@@ -302,7 +302,10 @@ impl A11y {
             }
             return;
         }
-        if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
+        if self.nodes.has_node(node_id) && self
+            .nodes
+            .focus_is_nearest_focusable_ancestor(|id| self.focus_ids.contains_key(&id))
+        {
             self.nodes.set_active_descendant(node_id);
         }
     }
@@ -568,6 +571,21 @@ impl A11yNodeBuilder {
         self.focus == Some(id)
     }
 
+    /// Whether the focused node is the nearest focusable ancestor of the current node: a claim made under another
+    /// focusable element (a nested listbox, a text field) belongs to that element, not to the focused container.
+    pub(crate) fn focus_is_nearest_focusable_ancestor(&self, focusable: impl Fn(NodeId) -> bool) -> bool {
+        let Some(focus) = self.focus else {
+            return false;
+        };
+        let ancestor_count = self.ids_stack.len().saturating_sub(1);
+        self.ids_stack[..ancestor_count]
+            .iter()
+            .rev()
+            .find(|id| **id == focus || focusable(**id))
+            == Some(&focus)
+    }
+
+    #[cfg(test)]
     pub(crate) fn focus_is_ancestor_of_current(&self) -> bool {
         let Some(focus) = self.focus else {
             return false;
@@ -763,6 +781,24 @@ mod tests {
         builder.pop(); // container
         let update = builder.finalize();
         assert_eq!(update.focus, item);
+    }
+
+    #[test]
+    fn active_descendant_claims_gate_on_the_nearest_focusable_ancestor() {
+        // (name, focusable nodes besides the focused container, honored)
+        let rows: [(&str, &[NodeId], bool); 2] = [
+            ("a plain group between: honored", &[], true),
+            ("a nested focusable between: not honored", &[NodeId(2)], false),
+        ];
+        for (name, focusable, honored) in rows {
+            let mut builder = new_builder();
+            assert!(builder.push(NodeId(1), test_node()));
+            builder.set_focus(NodeId(1));
+            assert!(builder.push(NodeId(2), test_node()));
+            assert!(builder.push(NodeId(3), test_node()));
+            let ok = builder.focus_is_nearest_focusable_ancestor(|id| focusable.contains(&id));
+            assert_eq!(ok, honored, "{name}");
+        }
     }
 
     #[test]
