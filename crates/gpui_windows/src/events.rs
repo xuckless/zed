@@ -1074,7 +1074,11 @@ impl WindowsWindowInner {
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let result = {
-            let mut a11y = self.state.a11y.borrow_mut();
+            // A nested `WM_GETOBJECT` (sent while the adapter answers the outer one) goes to `DefWindowProc`: the
+            // adapter is mid-call.
+            let Ok(mut a11y) = self.state.a11y.try_borrow_mut() else {
+                return None;
+            };
             let a11y = a11y.as_mut()?;
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),

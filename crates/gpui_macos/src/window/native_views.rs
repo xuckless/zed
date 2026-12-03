@@ -112,6 +112,27 @@ impl NativeViews {
         })
     }
 
+    /// The attached views at their placeholder nodes, for the accessibility adapter to list in reading order
+    /// (parallax-accesskit-macos). GPUI passes only placeholders without a graft: a graft is its view's content.
+    pub(super) fn a11y_views(
+        &self,
+        nodes: &[gpui::NativeViewA11yNode],
+    ) -> Vec<(accesskit::NodeId, *mut c_void)> {
+        nodes
+            .iter()
+            .filter_map(|node| {
+                let attached = self
+                    .views
+                    .iter()
+                    .find(|attached| attached.id == node.view)?;
+                Some((
+                    node.node_id,
+                    Retained::as_ptr(&attached.view) as *mut c_void,
+                ))
+            })
+            .collect()
+    }
+
     fn is_showing_any(&self) -> bool {
         self.views
             .iter()

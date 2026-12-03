@@ -90,6 +90,8 @@ pub struct WindowsWindowState {
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
+    /// Native views' own UI Automation providers (a11y_native_views.rs).
+    pub(crate) native_view_providers: RefCell<crate::a11y_native_views::NativeViewProviders>,
     pub mouse_position: Cell<Point<Pixels>>,
     /// The touches and pen strokes down in this window (pointer.rs).
     pub(crate) pointer_contacts: RefCell<crate::pointer::Contacts>,
@@ -197,6 +199,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
+            native_view_providers: RefCell::default(),
             mouse_position: Cell::new(Point::default()),
             pointer_contacts: RefCell::new(crate::pointer::Contacts::default()),
             touch_queue: RefCell::new(crate::pointer::TouchQueue::default()),
@@ -1154,6 +1157,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn a11y_update_window_bounds(&self) {
         // Windows UIA handles window bounds tracking automatically.
+    }
+
+    fn a11y_native_views(&self, nodes: &[gpui::NativeViewA11yNode]) {
+        crate::a11y_native_views::set_nodes(&self.state, nodes);
     }
 }
 

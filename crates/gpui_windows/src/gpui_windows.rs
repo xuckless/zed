@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+mod a11y_native_views;
 mod accessibility_display;
 mod clipboard;
 mod destination_list;
@@ -41,6 +42,7 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+pub use a11y_native_views::set_native_view_automation_provider;
 pub use directx_renderer::native_view_host::{composition_device, on_composition_device_changed};
 pub use platform::WindowsPlatform;
 

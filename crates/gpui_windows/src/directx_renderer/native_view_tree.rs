@@ -260,10 +260,11 @@ impl DirectComposition {
     }
 }
 
-/// Keeps a native view in its window's visual tree; dropping it takes the view out and releases its content.
-struct NativeViewAttachment {
-    window: Weak<WindowsWindowInner>,
-    id: NativeViewId,
+/// Keeps a native view in its window's visual tree; dropping it takes the view out and releases its content and its
+/// UI Automation provider (a11y_native_views.rs).
+pub(crate) struct NativeViewAttachment {
+    pub(crate) window: Weak<WindowsWindowInner>,
+    pub(crate) id: NativeViewId,
     /// The renderer's [`NativeViews::detached`].
     detached: Rc<RefCell<Vec<NativeViewId>>>,
 }
@@ -273,6 +274,7 @@ impl Drop for NativeViewAttachment {
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        crate::a11y_native_views::remove(&window.state, self.id);
         // At once, as a dropped `NSView` leaves its window; while the window draws (app code it runs, such as a
         // device-changed callback, may drop a view), at the start of the next frame.
         match window.state.renderer.try_borrow_mut() {

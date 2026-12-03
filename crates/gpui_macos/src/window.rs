@@ -2674,6 +2674,15 @@ impl PlatformWindow for MacWindow {
     fn a11y_update_window_bounds(&self) {
         // macOS handles window bounds tracking automatically via NSAccessibility.
     }
+
+    fn a11y_native_views(&self, nodes: &[gpui::NativeViewA11yNode]) {
+        let mut lock = self.0.lock();
+        let views = lock.native_views.a11y_views(nodes);
+        if let Some(adapter) = lock.accesskit_adapter.as_mut() {
+            // SAFETY: the views are attached, so `native_views` retains each one.
+            unsafe { adapter.set_native_views(&views) };
+        }
+    }
 }
 
 struct A11yActivationHandler {

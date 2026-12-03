@@ -26,7 +26,7 @@ use crate::*;
 
 pub(crate) mod native_view_host;
 mod native_view_surface;
-mod native_view_tree;
+pub(crate) mod native_view_tree;
 use gpui::*;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
