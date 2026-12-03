@@ -1529,7 +1529,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the heading level of this element.
+    /// Set the heading level of this element, from 1, as ARIA's `aria-level`.
     fn aria_level(mut self, level: usize) -> Self {
         self.interactivity().aria.level = Some(level);
         self
@@ -4045,10 +4045,10 @@ impl Interactivity {
         if let Some(orientation) = self.aria.orientation {
             node.set_orientation(orientation);
         }
-        if let Some(level) = self.aria.level {
-            node.set_level(level);
-        }
         // ARIA counts from 1, AccessKit from 0.
+        if let Some(level) = self.aria.level {
+            node.set_level(level.saturating_sub(1));
+        }
         if let Some(position) = self.aria.position_in_set {
             node.set_position_in_set(position.saturating_sub(1));
         }
@@ -5996,6 +5996,15 @@ mod tests {
         let mut node = accesskit::Node::new(accesskit::Role::ListItem);
         interactivity.write_a11y_info(&mut node);
         assert_eq!(node.position_in_set(), Some(0));
+    }
+
+    #[test]
+    fn test_write_a11y_info_aria_level_counts_from_one() {
+        let mut interactivity = Interactivity::default();
+        interactivity.aria.level = Some(1);
+        let mut node = accesskit::Node::new(accesskit::Role::Heading);
+        interactivity.write_a11y_info(&mut node);
+        assert_eq!(node.level(), Some(0));
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
