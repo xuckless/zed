@@ -5,16 +5,16 @@ use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
     msg_send,
     rc::{Allocated, Retained},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_foundation::{
-    NSDictionary, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
+    NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
     NSUserActivity, NSUserActivityTypeBrowsingWeb,
 };
 use objc2_quartz_core::CADisplayLink;
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIApplicationLaunchOptionsKey, UIOpenURLContext, UIScene,
+    UIApplication, UIApplicationDelegate, UICommand, UIMenuBuilder, UIMenuSystem, UIResponder, UIApplicationLaunchOptionsKey, UIOpenURLContext, UIScene,
     UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIWindowScene,
     UIWindowSceneDelegate,
 };
@@ -202,7 +202,8 @@ impl SceneConnectionOptions {
 }
 
 define_class!(
-    #[unsafe(super = NSObject)]
+    // A UIResponder, as Xcode's template makes it: UIApplication's next responder, so the menu bar's commands reach it.
+    #[unsafe(super(UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "GPUIIosAppDelegate"]
     #[ivars = Weak<IosPlatformState>]
@@ -218,6 +219,35 @@ define_class!(
                 .unwrap_or_default();
             let this = this.set_ivars(platform);
             unsafe { msg_send![super(this), init] }
+        }
+
+        /// The iPad menu bar: GPUI's menus join the main menu system's (app_menu.rs).
+        #[unsafe(method(buildMenuWithBuilder:))]
+        fn build_menu(&self, builder: &ProtocolObject<dyn UIMenuBuilder>) {
+            // SAFETY: UIResponder's own method, with UIKit's builder.
+            let () = unsafe { msg_send![super(self), buildMenuWithBuilder: builder] };
+            if builder.system() != UIMenuSystem::mainSystem(self.mtm()) {
+                return;
+            }
+            if let Some(platform) = self.ivars().upgrade() {
+                super::app_menu::build_menus(builder, &platform.app_menus.borrow(), self.mtm());
+            }
+        }
+
+        /// Every menu bar command's action: its property list is its tag (`AppMenus::tag`).
+        #[unsafe(method(gpuiMenuAction:))]
+        fn menu_action(&self, command: &UICommand) {
+            let Some(platform) = self.ivars().upgrade() else {
+                return;
+            };
+            let tag = command
+                .propertyList()
+                .and_then(|list| list.downcast::<NSNumber>().ok())
+                .map(|number| number.as_u64());
+            let action = tag.and_then(|tag| platform.app_menus.borrow().action(tag));
+            if let Some(action) = action {
+                platform.app_menu_action.with(|callback| callback(action.as_ref()));
+            }
         }
     }
 

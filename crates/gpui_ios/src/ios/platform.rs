@@ -19,6 +19,7 @@ use futures::{
 use gpui::{
     AccessibilityDisplaySettings, Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor,
     ClipboardItem, CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem,
+    OwnedMenu,
     PathFilter, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
     WindowParams,
@@ -35,7 +36,7 @@ use objc2_ui_kit::{
     UIAccessibilityIsReduceMotionEnabled, UIAccessibilityIsReduceTransparencyEnabled,
     UIAccessibilityReduceMotionStatusDidChangeNotification,
     UIAccessibilityReduceTransparencyStatusDidChangeNotification, UIApplication,
-    UIContentSizeCategoryDidChangeNotification, UIPasteboard,
+    UIContentSizeCategoryDidChangeNotification, UIMenuSystem, UIPasteboard,
     UIScreenModeDidChangeNotification, UITextInputCurrentInputModeDidChangeNotification,
     UITraitEnvironment, UIUserInterfaceStyle, UIViewController,
 };
@@ -71,6 +72,9 @@ pub(crate) struct IosPlatformState {
     pub(super) a11y_host: RefCell<Option<super::A11yHostFactory>>,
     /// The last document picker's delegate, kept alive here as UIKit holds it weakly (document_picker.rs).
     document_picker: RefCell<Option<Retained<super::document_picker::DocumentPickerDelegate>>>,
+    /// The menus `set_menus` gave, for `get_menus` and the iPad menu bar the app delegate builds (app_menu.rs).
+    pub(super) app_menus: RefCell<super::app_menu::AppMenus>,
+    pub(super) app_menu_action: CallbackSlot<Box<dyn FnMut(&dyn Action)>>,
 }
 
 impl Default for IosPlatform {
@@ -100,6 +104,8 @@ impl IosPlatform {
             text_scale_observer: RefCell::new(None),
             a11y_host: RefCell::new(None),
             document_picker: RefCell::new(None),
+            app_menus: RefCell::default(),
+            app_menu_action: CallbackSlot::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -440,17 +446,23 @@ impl Platform for IosPlatform {
         self.0.application.memory_warning.set(callback);
     }
 
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {
-        // iOS doesn't have a menu bar
-        // Could potentially integrate with UIMenuBuilder for context menus
+    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+        self.0.app_menus.borrow_mut().set(menus, keymap);
+        // The app delegate's buildMenuWithBuilder: adds them to the iPad menu bar.
+        UIMenuSystem::mainSystem(main_thread_marker().expect("UIKit requires the main thread"))
+            .setNeedsRebuild();
+    }
+
+    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
+        Some(self.0.app_menus.borrow().menus().to_vec())
     }
 
     fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
         // iOS doesn't have a dock menu
     }
 
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {
-        // Not applicable on iOS
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
+        self.0.app_menu_action.set(callback);
     }
 
     fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {

@@ -2,6 +2,7 @@
 
 mod a11y_host;
 mod alert;
+mod app_menu;
 mod application;
 mod display;
 mod document_picker;
