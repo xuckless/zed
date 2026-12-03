@@ -13,13 +13,13 @@ use futures::channel::oneshot;
 use gpui::{
     AccessibilityDisplaySettings, Action, ActivationPolicy, ActivityGuard, AnyWindowHandle,
     BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
-    KeyContext, Keymap, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform,
+    KeyContext, Keymap, Menu, MenuItem, OsMenu, OwnedMenu, PathFilter, PathPromptOptions, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState, WindowAppearance,
     WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_apple::{
-    keychain,
+    keychain, path_filter_types,
     process_info::{self, ProcessInfoObserver},
 };
 use gpui_util::{ResultExt, new_std_command};
@@ -872,6 +872,14 @@ impl Platform for MacPlatform {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths_filtered(options, Vec::new())
+    }
+
+    fn prompt_for_paths_filtered(
+        &self,
+        options: PathPromptOptions,
+        filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
@@ -890,6 +898,9 @@ impl Platform for MacPlatform {
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
                 panel.setAllowsMultipleSelection(options.multiple);
+                if !filters.is_empty() {
+                    panel.setAllowedContentTypes(&path_filter_types::content_types(&filters));
+                }
 
                 panel.setCanCreateDirectories(true);
                 panel.setResolvesAliases(false);
@@ -929,6 +940,15 @@ impl Platform for MacPlatform {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path_filtered(directory, suggested_name, Vec::new())
+    }
+
+    fn prompt_for_new_path_filtered(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let url = NSURL::from_directory_path(directory);
         let suggested_name = suggested_name.map(NSString::from_str);
         let (done_tx, done_rx) = oneshot::channel();
@@ -947,6 +967,9 @@ impl Platform for MacPlatform {
                     return;
                 };
                 panel.setDirectoryURL(url.as_deref());
+                if !filters.is_empty() {
+                    panel.setAllowedContentTypes(&path_filter_types::content_types(&filters));
+                }
 
                 if let Some(suggested_name) = suggested_name {
                     panel.setNameFieldStringValue(&suggested_name);
