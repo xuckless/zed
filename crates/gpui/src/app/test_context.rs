@@ -425,6 +425,11 @@ impl TestAppContext {
             .simulate_path_prompt_response(select_paths);
     }
 
+    /// The filters the latest `prompt_for_paths*` or `prompt_for_new_path*` call was given (empty when unfiltered).
+    pub fn path_prompt_filters(&self) -> Vec<crate::PathFilter> {
+        self.test_platform.path_prompt_filters()
+    }
+
     /// Returns true if there's a path selection dialog pending.
     pub fn did_prompt_for_paths(&self) -> bool {
         self.test_platform.did_prompt_for_paths()
@@ -1353,7 +1358,7 @@ mod tests {
         SystemNotificationResponse, TestAppContext,
     };
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     #[gpui::test]
@@ -1719,5 +1724,35 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    #[gpui::test]
+    fn test_path_prompt_filters_reach_the_platform(cx: &mut TestAppContext) {
+        let images = vec![crate::PathFilter::new("Images").extensions(["png"]).mime(["image/png"])];
+        // (name, save dialog?, filters given (None = the unfiltered method), filters the platform saw)
+        let rows: [(&str, bool, Option<Vec<crate::PathFilter>>, Vec<crate::PathFilter>); 5] = [
+            ("open filtered", false, Some(images.clone()), images.clone()),
+            ("open unfiltered after a filtered one", false, None, Vec::new()),
+            ("save filtered", true, Some(images.clone()), images.clone()),
+            ("save unfiltered after a filtered one", true, None, Vec::new()),
+            ("open with no filters", false, Some(Vec::new()), Vec::new()),
+        ];
+        let options = || PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        };
+        for (name, save, given, seen) in rows {
+            cx.update(|cx| match (save, given) {
+                (false, Some(filters)) => drop(cx.prompt_for_paths_filtered(options(), filters)),
+                (false, None) => drop(cx.prompt_for_paths(options())),
+                (true, Some(filters)) => {
+                    drop(cx.prompt_for_new_path_filtered(Path::new("/"), None, filters))
+                }
+                (true, None) => drop(cx.prompt_for_new_path(Path::new("/"), None)),
+            });
+            assert_eq!(cx.path_prompt_filters(), seen, "{name}");
+        }
     }
 }

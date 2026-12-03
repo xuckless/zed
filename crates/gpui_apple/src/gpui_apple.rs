@@ -11,6 +11,7 @@ pub mod keychain;
 mod metal_atlas;
 pub mod metal_renderer;
 pub mod native_view_placement;
+pub mod path_filter_types;
 pub mod process_info;
 
 #[cfg(feature = "font-kit")]

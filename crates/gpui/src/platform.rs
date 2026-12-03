@@ -1,6 +1,7 @@
 mod app_menu;
 mod keyboard;
 mod keystroke;
+mod path_filter;
 mod platform_info;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -82,6 +83,7 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use path_filter::*;
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -491,6 +493,25 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
+    /// [`Self::prompt_for_paths`] showing only files the filters match. A platform that cannot filter keeps this
+    /// default, which shows every file.
+    fn prompt_for_paths_filtered(
+        &self,
+        options: PathPromptOptions,
+        _filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths(options)
+    }
+    /// [`Self::prompt_for_new_path`] offering the filters as the file types to save as. A platform that cannot
+    /// filter keeps this default.
+    fn prompt_for_new_path_filtered(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        _filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path(directory, suggested_name)
+    }
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);

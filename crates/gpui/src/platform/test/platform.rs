@@ -123,6 +123,8 @@ pub(crate) struct TestPrompts {
         PathPromptOptions,
         oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
     )>,
+    /// The filters the latest path prompt was given (empty for an unfiltered one).
+    filters: Vec<crate::PathFilter>,
 }
 
 impl TestPlatform {
@@ -308,6 +310,11 @@ impl TestPlatform {
             );
         }
         tx.send(Ok(selection)).ok();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn path_prompt_filters(&self) -> Vec<crate::PathFilter> {
+        self.prompts.borrow().filters.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -642,7 +649,22 @@ impl Platform for TestPlatform {
         options: crate::PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts.borrow_mut().paths.push_back((options, tx));
+        let mut prompts = self.prompts.borrow_mut();
+        prompts.paths.push_back((options, tx));
+        prompts.filters.clear();
+        rx
+    }
+
+    /// Queues the prompt like [`Self::prompt_for_paths`] and records its filters for
+    /// `TestAppContext::path_prompt_filters`.
+    #[cfg(any(test, feature = "test-support"))]
+    fn prompt_for_paths_filtered(
+        &self,
+        options: crate::PathPromptOptions,
+        filters: Vec<crate::PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
+        let rx = self.prompt_for_paths(options);
+        self.prompts.borrow_mut().filters = filters;
         rx
     }
 
@@ -667,10 +689,23 @@ impl Platform for TestPlatform {
         _suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<std::path::PathBuf>>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts
-            .borrow_mut()
-            .new_path
-            .push_back((directory.to_path_buf(), tx));
+        let mut prompts = self.prompts.borrow_mut();
+        prompts.new_path.push_back((directory.to_path_buf(), tx));
+        prompts.filters.clear();
+        rx
+    }
+
+    /// Queues the prompt like [`Self::prompt_for_new_path`] and records its filters for
+    /// `TestAppContext::path_prompt_filters`.
+    #[cfg(any(test, feature = "test-support"))]
+    fn prompt_for_new_path_filtered(
+        &self,
+        directory: &std::path::Path,
+        suggested_name: Option<&str>,
+        filters: Vec<crate::PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<std::path::PathBuf>>> {
+        let rx = self.prompt_for_new_path(directory, suggested_name);
+        self.prompts.borrow_mut().filters = filters;
         rx
     }
 

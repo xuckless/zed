@@ -55,7 +55,7 @@ use crate::{
     Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle,
     DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload,
     FocusHandle, FocusMap, ForegroundExecutor, GestureTuning, Global, KeyBinding, KeyContext,
-    Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions,
+    Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathFilter, PathPromptOptions,
     Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point,
     PowerMode, Priority, PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render,
     RenderImage, RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString,
@@ -2414,6 +2414,29 @@ impl App {
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         self.platform.prompt_for_new_path(directory, suggested_name)
+    }
+
+    /// [`Self::prompt_for_paths`] showing only the files the filters match (none = every file; how each OS shows
+    /// several: [`PathFilter`]).
+    /// Platforms that cannot filter show every file.
+    pub fn prompt_for_paths_filtered(
+        &self,
+        options: PathPromptOptions,
+        filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.platform.prompt_for_paths_filtered(options, filters)
+    }
+
+    /// [`Self::prompt_for_new_path`] offering the filters as the types to save as (the first is preselected).
+    /// Platforms that cannot filter ignore them.
+    pub fn prompt_for_new_path_filtered(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.platform
+            .prompt_for_new_path_filtered(directory, suggested_name, filters)
     }
 
     /// Reveals the specified path at the platform level, such as in Finder on macOS.
