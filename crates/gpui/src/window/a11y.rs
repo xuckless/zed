@@ -103,6 +103,7 @@ use crate::*;
 pub(crate) mod activation;
 pub(crate) mod announce;
 mod aria_sets;
+mod expand_as_click;
 pub(crate) mod form;
 #[cfg(test)]
 mod form_tests;

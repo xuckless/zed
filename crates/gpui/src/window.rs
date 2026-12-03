@@ -8575,6 +8575,10 @@ impl Window {
         if let Some(step) = self.set_value_as_step(&request) {
             return self.handle_a11y_action(step, cx);
         }
+        // An Expand or Collapse no listener took is a Click (window/a11y/expand_as_click.rs).
+        if let Some(click) = self.expand_as_click(&request) {
+            return self.handle_a11y_action(click, cx);
+        }
 
         // Fall back to built-in action handling.
         match request.action {
