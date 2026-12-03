@@ -21,9 +21,7 @@ use constants::{
     kPrecisePointerHitSlop, kPrecisePointerPanSlop, kPrecisePointerScaleSlop, kScaleSlop,
     kTouchSlop,
 };
-use velocity_tracker::VelocityEstimate;
-pub(crate) use velocity_tracker::VelocityTracker;
-pub use velocity_tracker::VelocityTrackerKind;
+pub use velocity_tracker::{VelocityEstimate, VelocityTracker, VelocityTrackerKind};
 
 use std::mem;
 use std::time::Duration;

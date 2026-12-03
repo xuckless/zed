@@ -45,12 +45,12 @@ const MAC_OS_SCROLL_VIEW_FLING_WEIGHTS: [(isize, f64); 3] = [(-2, 0.15), (-1, 0.
 
 /// A velocity in two dimensions and the distance it was estimated over.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct VelocityEstimate {
+pub struct VelocityEstimate {
     /// The number of pixels per second of velocity in the x and y directions.
-    pub(crate) pixels_per_second: Point<f32>,
+    pub pixels_per_second: Point<f32>,
     /// The difference between the first and last position sample used
     /// to compute [`Self::pixels_per_second`].
-    pub(crate) offset: Point<f32>,
+    pub offset: Point<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +70,7 @@ struct PointAtTime {
 ///
 /// The quality of the velocity estimation will be better if more data points
 /// have been received.
-pub(crate) struct VelocityTracker {
+pub struct VelocityTracker {
     kind: VelocityTrackerKind,
     // Circular buffer; current sample at index. `IOSScrollViewFlingVelocityTracker`'s
     // `_touchSamples` (its `_sampleSize` is also 20) is this same buffer: the
@@ -82,7 +82,7 @@ pub(crate) struct VelocityTracker {
 
 impl VelocityTracker {
     /// Create a new velocity tracker of a [`VelocityTrackerKind`].
-    pub(crate) fn with_kind(kind: VelocityTrackerKind) -> Self {
+    pub fn with_kind(kind: VelocityTrackerKind) -> Self {
         Self {
             kind,
             samples: [None; HISTORY_SIZE],
@@ -91,7 +91,7 @@ impl VelocityTracker {
     }
 
     /// Adds a position as the given time to the tracker.
-    pub(crate) fn add_position(&mut self, time: Instant, position: Point<Pixels>) {
+    pub fn add_position(&mut self, time: Instant, position: Point<Pixels>) {
         if let (
             VelocityTrackerKind::IOSScrollViewFling | VelocityTrackerKind::MacOSScrollViewFling,
             Some(previous_point),
@@ -117,7 +117,7 @@ impl VelocityTracker {
     ///
     /// Returns zero if there is no data from which to compute an estimate, or
     /// if the pointer has not moved for 40 ms.
-    pub(crate) fn get_velocity_estimate(&self, now: Instant) -> VelocityEstimate {
+    pub fn get_velocity_estimate(&self, now: Instant) -> VelocityEstimate {
         let Some(newest_sample) = self.samples[self.index] else {
             debug_assert!(
                 self.kind == VelocityTrackerKind::LeastSquares,
@@ -169,7 +169,7 @@ impl VelocityTracker {
 
     /// Computes the velocity of the pointer at the time of the last provided
     /// data point, in pixels per second (the estimate's `pixels_per_second`).
-    pub(crate) fn get_velocity(&self, now: Instant) -> Point<f32> {
+    pub fn get_velocity(&self, now: Instant) -> Point<f32> {
         self.get_velocity_estimate(now).pixels_per_second
     }
 
