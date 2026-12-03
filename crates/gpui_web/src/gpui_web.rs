@@ -53,7 +53,7 @@ mod webgpu_canvas_probe;
 mod window;
 
 #[cfg(target_family = "wasm")]
-pub use a11y_host::{A11yHost, A11yHostFactory, A11yHostWindow};
+pub use a11y_host::{A11yHost, A11yHostFactory, A11yHostWindow, A11yNativeView};
 #[cfg(target_family = "wasm")]
 pub use dispatcher::WebDispatcher;
 #[cfg(target_family = "wasm")]

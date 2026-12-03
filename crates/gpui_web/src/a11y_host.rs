@@ -23,6 +23,17 @@ pub trait A11yHost {
     fn tree_update(&self, update: gpui::accesskit::TreeUpdate);
     /// `PlatformWindow::a11y_update_window_bounds`.
     fn window_bounds_changed(&self);
+    /// `PlatformWindow::a11y_native_views`, sent before each tree update: the placeholder nodes of the window's
+    /// native views without a graft, each with the element that hosts the view's content (its `id` is set), for
+    /// `aria-owns`.
+    fn native_views(&self, views: Vec<A11yNativeView>);
+}
+
+/// A native view's placeholder node, and the element hosting the view (Flutter's `flt-platform-view`, here
+/// `<gpui-native-view id="gpui-native-view-N">`).
+pub struct A11yNativeView {
+    pub node_id: gpui::accesskit::NodeId,
+    pub element: web_sys::HtmlElement,
 }
 
 /// Makes the host for each window the platform opens.

@@ -1,5 +1,6 @@
-// `render_content`, `ensure_content_correctly_sized`, `create_slot`, `reset_anchor` and `detach_native_view` are
-// ported from flutter/flutter engine/src/flutter/lib/web_ui/lib/src/engine/platform_views/content_manager.dart,
+// `render_content`, `ensure_content_correctly_sized`, `create_slot`, `reset_anchor`, `detach_native_view` and
+// `get_platform_view_dom_id` are ported from flutter/flutter
+// engine/src/flutter/lib/web_ui/lib/src/engine/platform_views/content_manager.dart,
 // slots.dart and embedder.dart (`_resetAnchor`, `disposeView`) @ 3.50.1 (ae9b586f34a8443573f82ef57c3bf914a908cbf7).
 // Copyright 2014 The Flutter Authors. BSD-3-Clause, see third_party/flutter/LICENSE.
 
@@ -82,6 +83,8 @@ pub(crate) struct NativeViews {
     hit_test: CallbackSlot<HitTest>,
     occluders: CallbackSlot<Occluders>,
     focused: Focused,
+    /// The number of views attached so far: the next wrapper's DOM id.
+    attached: Cell<u64>,
 }
 
 struct Layer {
@@ -163,6 +166,12 @@ fn set_styles(element: &web_sys::HtmlElement, styles: &[(&str, &str)]) {
             log::warn!("native views: cannot set {property}: {error:?}");
         }
     }
+}
+
+/// Flutter's `getPlatformViewDomId` (slots.dart): the `id` of the wrapper that hosts a view's content, which the
+/// accessibility host's `aria-owns` points at.
+fn get_platform_view_dom_id(number: u64) -> String {
+    format!("gpui-native-view-{number}")
 }
 
 fn create(document: &web_sys::Document, tag: &str) -> Option<web_sys::HtmlElement> {
@@ -457,6 +466,9 @@ impl WebWindowInner {
         );
         reset_anchor(&slot);
         let wrapper = create(document, "gpui-native-view")?;
+        let number = self.native_views.attached.get();
+        self.native_views.attached.set(number + 1);
+        wrapper.set_id(&get_platform_view_dom_id(number));
         reset_anchor(&wrapper);
         ensure_content_correctly_sized(&content);
         wrapper.append_child(&content).ok()?;
@@ -475,6 +487,27 @@ impl WebWindowInner {
             content,
             placed: None,
         })
+    }
+
+    /// `PlatformWindow::a11y_native_views` for the accessibility host: each placeholder with its view's wrapper.
+    pub(crate) fn a11y_native_views(
+        &self,
+        nodes: &[gpui::NativeViewA11yNode],
+    ) -> Vec<crate::A11yNativeView> {
+        let layer = self.native_views.layer.borrow();
+        let Some(layer) = layer.as_ref() else {
+            return Vec::new();
+        };
+        nodes
+            .iter()
+            .filter_map(|node| {
+                let slot = layer.slots.iter().find(|slot| slot.id == node.view)?;
+                Some(crate::A11yNativeView {
+                    node_id: node.node_id,
+                    element: slot.wrapper.clone(),
+                })
+            })
+            .collect()
     }
 
     /// DOM focus moved: if it is inside a view's slot now, GPUI focuses that view's handle.

@@ -1200,6 +1200,12 @@ impl PlatformWindow for WebWindow {
         }
     }
 
+    fn a11y_native_views(&self, nodes: &[gpui::NativeViewA11yNode]) {
+        if let Some(host) = &self.a11y_host {
+            host.native_views(self.inner.a11y_native_views(nodes));
+        }
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.inner.state.borrow().renderer.gpu_specs()
     }
