@@ -7,7 +7,9 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    // Quads below this index are drawn by the opaque pass; it stops at the first backdrop, which must not read them.
+    uint opaque_quad_limit;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -534,7 +536,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (quad_id < opaque_quad_limit && is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -1396,3 +1398,5 @@ float4 native_view_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_Inst
 float4 native_view_fragment(float4 position: SV_Position): SV_Target {
     return float4(0.0, 0.0, 0.0, 0.0);
 }
+
+#include "material.hlsl"

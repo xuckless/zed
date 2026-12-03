@@ -24,6 +24,8 @@ use crate::directx_renderer::native_view_tree::{NativeViewHole, NativeViewTree, 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::*;
 
+mod backdrop_plan;
+mod directx_backdrop;
 pub(crate) mod native_view_host;
 mod native_view_surface;
 pub(crate) mod native_view_tree;
@@ -97,6 +99,7 @@ struct DirectXRenderPipelines {
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
     native_view_holes: PipelineState<NativeViewHole>,
+    backdrops: directx_backdrop::BackdropPipelines,
 }
 
 struct DirectXGlobalElements {
@@ -219,7 +222,12 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        opaque_quad_limit: usize,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -236,7 +244,8 @@ impl DirectXRenderer {
                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                 is_bgr: self.font_info.is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                opaque_quad_limit: opaque_quad_limit as u32,
+                _pad: 0,
             }],
         )?;
         unsafe {
@@ -392,12 +401,15 @@ impl DirectXRenderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        let opaque_quad_limit = backdrop_plan::opaque_quad_limit(scene.batches(), scene.quads.len());
+        let opaque = matches!(background_appearance, WindowBackgroundAppearance::Opaque);
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
                 _ => [0.0f32; 4],
             },
             depth_scale,
+            opaque_quad_limit,
         )?;
         self.upload_scene_buffers(scene)?;
 
@@ -414,9 +426,10 @@ impl DirectXRenderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(opaque_quad_limit)?;
         }
 
+        let mut behind = directx_backdrop::Behind::new(scene, [self.width, self.height], opaque);
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
@@ -433,7 +446,7 @@ impl DirectXRenderer {
                 self.set_viewport_depth_range(depth, depth)?;
             }
 
-            match batch {
+            match &batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
@@ -441,7 +454,7 @@ impl DirectXRenderer {
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
+                    path_tile_cursor += scene.paths[range.clone()]
                         .iter()
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
@@ -449,19 +462,22 @@ impl DirectXRenderer {
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    self.draw_monochrome_sprites(*texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    self.draw_subpixel_sprites(*texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    self.draw_polychrome_sprites(*texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                PrimitiveBatch::NativeViews(range) => self.draw_native_view_holes(range),
-                // The window reports no GPU tier, so the scene draws every backdrop as its fallback quad and
-                // holds none for this renderer.
-                PrimitiveBatch::Backdrops(_) => Ok(()),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range.clone()]),
+                PrimitiveBatch::NativeViews(range) => self.draw_native_view_holes(range.clone()),
+                PrimitiveBatch::Backdrops(range) => self.draw_backdrops(
+                    scene,
+                    range.clone(),
+                    quad_depth(quad_cursor, depth_scale),
+                    &behind,
+                ),
                 // Kinds newer than this renderer draw nothing.
                 _ => Ok(()),
             }
@@ -479,6 +495,7 @@ impl DirectXRenderer {
                     scene.surfaces.len(),
                 )
             })?;
+            behind.add(scene, &batch, &mut self.pipelines.backdrops.paths);
         }
         self.discard_depth_buffer();
         Ok(())
@@ -721,6 +738,11 @@ impl DirectXRenderer {
             )?;
         }
 
+        self.pipelines.backdrops.upload(
+            &devices.device,
+            &devices.device_context,
+            &scene.backdrops,
+        )?;
         self.upload_native_view_holes(scene)
     }
 
@@ -1043,6 +1065,7 @@ impl DirectXRenderPipelines {
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
         let native_view_holes = native_view_tree::hole_pipeline(device)?;
+        let backdrops = directx_backdrop::BackdropPipelines::new(device)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1056,6 +1079,7 @@ impl DirectXRenderPipelines {
             subpixel_sprites,
             poly_sprites,
             native_view_holes,
+            backdrops,
         })
     }
 }
@@ -1130,7 +1154,9 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    /// Quads below this index are drawn by the opaque pass ([`backdrop_plan::opaque_quad_limit`]).
+    opaque_quad_limit: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1782,6 +1808,8 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         NativeView,
+        BackdropMaterial,
+        BackdropPyramid,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1858,6 +1886,14 @@ pub(crate) mod shader_resources {
                 ShaderModule::NativeView => match target {
                     ShaderTarget::Vertex => NATIVE_VIEW_VERTEX_BYTES,
                     ShaderTarget::Fragment => NATIVE_VIEW_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropMaterial => match target {
+                    ShaderTarget::Vertex => BACKDROP_MATERIAL_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_MATERIAL_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropPyramid => match target {
+                    ShaderTarget::Vertex => BACKDROP_PYRAMID_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_PYRAMID_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1940,6 +1976,8 @@ pub(crate) mod shader_resources {
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::NativeView => "native_view",
+                ShaderModule::BackdropMaterial => "backdrop_material",
+                ShaderModule::BackdropPyramid => "backdrop_pyramid",
             }
         }
     }

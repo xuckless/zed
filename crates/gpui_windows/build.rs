@@ -50,6 +50,8 @@ mod shader_compilation {
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
         println!("cargo:rerun-if-changed={}", shader_path.display());
+        // shaders.hlsl includes it.
+        println!("cargo:rerun-if-changed={}", shader_path.with_file_name("material.hlsl").display());
 
         // Check if fxc.exe is available
         let fxc_path = find_fxc_compiler();
@@ -65,6 +67,8 @@ mod shader_compilation {
             "subpixel_sprite",
             "polychrome_sprite",
             "native_view",
+            "backdrop_material",
+            "backdrop_pyramid",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
