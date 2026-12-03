@@ -28,6 +28,7 @@ mod ime_mirror;
 #[cfg(target_family = "wasm")]
 mod keyboard;
 #[cfg(target_family = "wasm")]
+mod key_char;
 mod keyboard_inset;
 #[cfg(target_family = "wasm")]
 mod logging;

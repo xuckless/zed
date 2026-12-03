@@ -788,7 +788,7 @@ impl WebWindowInner {
                 && !modifiers.platform
                 && !modifiers.control
                 && !modifiers.alt
-                && (key_char.is_some()
+                && (key_char.as_deref().is_some_and(crate::key_char::inserts_text)
                     || matches!(key.as_str(), "backspace" | "delete")
                     // A textarea turns Enter into an `insertLineBreak`
                     // beforeinput; an `<input>` has no line breaks, so its
@@ -824,7 +824,7 @@ impl WebWindowInner {
             }
 
             if keystroke_inserts_text(&modifiers, is_mac_platform(this.os))
-                && let Some(text) = key_char
+                && let Some(text) = key_char.filter(|text| crate::key_char::inserts_text(text))
             {
                 this.with_input_handler(|handler| {
                     handler.replace_text_in_range(None, &text);
@@ -1422,6 +1422,10 @@ fn compute_key_char(
 
     if gpui_key == "space" {
         return Some(" ".to_string());
+    }
+
+    if let Some(key_char) = crate::key_char::named_key_char(gpui_key, event.is_composing()) {
+        return Some(key_char);
     }
 
     let raw_key = event.key();
