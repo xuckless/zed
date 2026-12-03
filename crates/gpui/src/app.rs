@@ -1062,6 +1062,8 @@ pub struct App {
     reduce_transparency: bool,
     /// The highest material tier the app's windows draw ([`App::set_material_tier_cap`]).
     material_tier_cap: MaterialTier,
+    /// The material shaders the app registered ([`App::register_material_shader`]).
+    pub(crate) material_shaders: crate::MaterialShaders,
     /// What the app follows of the OS's display settings ([`App::follow_os_display`]).
     os_display: OsDisplay,
     /// The app's override of the platform's gesture tuning, set by [`App::set_gesture_tuning`].
@@ -1221,6 +1223,7 @@ impl App {
                 reduce_motion: startup_display.reduce_motion,
                 reduce_transparency: startup_display.reduce_transparency,
                 material_tier_cap: MaterialTier::Full,
+                material_shaders: crate::MaterialShaders::default(),
                 os_display: OsDisplay {
                     last: accessibility_display,
                     motion: SetBy::Os,
@@ -1626,6 +1629,19 @@ impl App {
     /// The highest material tier the app's windows draw. [`MaterialTier::Full`] unless the app lowers it.
     pub fn material_tier_cap(&self) -> MaterialTier {
         self.material_tier_cap
+    }
+
+    /// Registers a material shader, for [`crate::CustomMaterial`]s to draw elements' backdrops with.
+    ///
+    /// `wgsl` starts with the line `// material prelude 1` and defines `fn material(i: MaterialInput) ->
+    /// vec4<f32>`, the colour of each pixel; the prelude gives it `MaterialInput`, `backdrop(pos, blur)` and
+    /// `sd_rounded_rect`. It is parsed, validated and translated for the platform's renderer now, once; renderers
+    /// compile it once per surface format. Registering a source again returns the same id.
+    pub fn register_material_shader(
+        &mut self,
+        wgsl: &str,
+    ) -> Result<crate::ShaderId, crate::ShaderError> {
+        self.material_shaders.register(wgsl)
     }
 
     /// Caps how much of a backdrop material the app's windows draw, below what their GPU and the OS allow

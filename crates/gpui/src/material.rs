@@ -166,6 +166,14 @@ impl BackdropMaterial {
 pub enum Backdrop {
     /// The built-in glass material.
     Material(BackdropMaterial),
+    /// A material drawn by the app's own shader ([`crate::App::register_material_shader`]).
+    Custom(crate::CustomMaterial),
+}
+
+impl From<crate::CustomMaterial> for Backdrop {
+    fn from(material: crate::CustomMaterial) -> Self {
+        Backdrop::Custom(material)
+    }
 }
 
 impl From<BackdropMaterial> for Backdrop {

@@ -218,7 +218,7 @@ enum Rows {
 
 impl Behind {
     pub(super) fn new(scene: &Scene, target: [u32; 2], opaque: bool) -> Self {
-        let rows = match scene.backdrops.is_empty() {
+        let rows = match scene.backdrops.is_empty() && scene.custom_materials.is_empty() {
             true => Rows::Unused,
             false => {
                 let mut hasher = DefaultHasher::new();
@@ -253,6 +253,16 @@ impl Behind {
                 Some(row_bytes(&scene.polychrome_sprites[range.clone()]))
             }
             PrimitiveBatch::Backdrops(range) => Some(row_bytes(&scene.backdrops[range.clone()])),
+            // A custom material draws from its uniforms and shader only (patch 0154).
+            PrimitiveBatch::CustomMaterials { shader, range } => {
+                if let Rows::Hashed(hasher) = &mut self.rows {
+                    hasher.write_u64(shader.0);
+                    for material in &scene.custom_materials[range.clone()] {
+                        hasher.write(MaterialUniforms::new(material, [0., 0.], false).as_bytes());
+                    }
+                }
+                Some(&[][..])
+            }
             // This renderer draws nothing for surfaces.
             PrimitiveBatch::Surfaces(_) => Some(&[][..]),
             PrimitiveBatch::Paths(range) => {
@@ -281,8 +291,10 @@ impl Behind {
             // Kinds newer than this renderer.
             _ => None,
         };
-        if let PrimitiveBatch::Backdrops(range) = batch
-            && backdrop_plan::capture(&scene.backdrops[range.clone()], self.target).is_some()
+        // A batch that reads the backdrop takes a pyramid slot only when its capture lies on screen (patch 0153).
+        if backdrop_plan::reads(scene, batch)
+            .and_then(|(reach, blur)| backdrop_plan::capture_reach(reach, blur, self.target))
+            .is_some()
         {
             self.batch += 1;
         }
@@ -345,14 +357,79 @@ impl DirectXRenderer {
         depth: f32,
         behind: &Behind,
     ) -> Result<()> {
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        let context = &devices.device_context;
         let Some(capture) =
             backdrop_plan::capture(&scene.backdrops[range.clone()], [self.width, self.height])
         else {
             return Ok(());
         };
+        self.build_pyramid(capture, depth, behind)?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        let pipelines = &self.pipelines.backdrops;
+        pipelines.material.draw_range_with_texture(
+            context,
+            slice::from_ref(&pipelines.pyramids[behind.batch].all_levels),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            slice::from_ref(&self.globals.sampler),
+            range.start as u32,
+            range.len() as u32,
+        )
+    }
+
+    /// Draws one batch of custom materials of shader `shader` (patch 0154) at the batch's depth, first capturing
+    /// what is behind them into a pyramid, as a backdrop batch does, when the shader reads it.
+    pub(super) fn draw_custom_materials(
+        &mut self,
+        scene: &Scene,
+        batch: &PrimitiveBatch,
+        depth: f32,
+        behind: &Behind,
+    ) -> Result<()> {
+        let PrimitiveBatch::CustomMaterials { shader, range } = batch else {
+            return Ok(());
+        };
+        let capture = backdrop_plan::reads(scene, batch).and_then(|(reach, blur)| {
+            backdrop_plan::capture_reach(reach, blur, [self.width, self.height])
+        });
+        if let Some(capture) = capture {
+            self.build_pyramid(capture, depth, behind)?;
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let pipelines = &self.pipelines.backdrops;
+        let pyramid = match (capture, &pipelines.params) {
+            (Some(_), Some(params)) => pipelines.pyramids[behind.batch]
+                .all_levels
+                .as_ref()
+                .map(|view| (view, params)),
+            _ => None,
+        };
+        self.pipelines.custom_materials.draw(
+            &devices.device_context,
+            scene,
+            *shader,
+            range.clone(),
+            RENDER_TARGET_FORMAT,
+            [resources.viewport.Width, resources.viewport.Height],
+            pyramid,
+        )
+    }
+
+    /// Copies `capture` from the target into batch `behind.batch`'s pyramid and blurs it (unless what is behind
+    /// is unchanged since it was built), then leaves the target bound at `depth` and the capture's parameters in
+    /// `BackdropParams`, ready for the batch's materials.
+    fn build_pyramid(
+        &mut self,
+        capture: backdrop_plan::Capture,
+        depth: f32,
+        behind: &Behind,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = &devices.device_context;
         let pipelines = &mut self.pipelines.backdrops;
         let extent = backdrop_plan::pyramid_extent(capture.size);
         let pyramid = Pyramid::for_batch(
@@ -461,19 +538,9 @@ impl DirectXRenderer {
             );
             context.RSSetViewports(Some(slice::from_ref(&viewport)));
         }
-        pipelines.material.draw_range_with_texture(
-            context,
-            slice::from_ref(&pyramid.all_levels),
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            range.start as u32,
-            range.len() as u32,
-        )
+        Ok(())
     }
 }
 
 #[cfg(all(test, feature = "test-support"))]
-mod tests;
+pub(super) mod tests;

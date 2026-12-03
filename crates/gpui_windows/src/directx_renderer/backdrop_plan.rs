@@ -3,7 +3,9 @@
 //! `directx_backdrop.rs` acts on these. Plain `gpui` and `std` only, so its rows run on any host
 //! (`scripts/patch-test.sh`'s `windows-pure` crate).
 
-use gpui::{GpuTier, PaintBackdrop, PrimitiveBatch};
+use gpui::{
+    Bounds, GpuTier, PaintBackdrop, PaintCustomMaterial, PrimitiveBatch, ScaledPixels, Scene,
+};
 
 /// The deepest pyramid level below the captured image, as the owner's glass shader (private) @ 8bba8d9 caps its
 /// pyramid (`engine.ts`: `Math.min(7, …)`).
@@ -33,6 +35,44 @@ pub(crate) fn software_adapter(flagged: bool, vendor: u32, device: u32) -> bool 
     flagged || SOFTWARE_ADAPTERS.contains(&(vendor, device))
 }
 
+/// What `batch` reads of the target drawn before it: the union of its reach and the deepest blur it reads, device
+/// pixels. `None` for a batch that reads nothing. Backdrops read; custom materials (patch 0154) read when their
+/// shader calls `backdrop`, blurring by up to their reach. One arm per kind that reads.
+pub(crate) fn reads(scene: &Scene, batch: &PrimitiveBatch) -> Option<(Bounds<ScaledPixels>, f32)> {
+    match batch {
+        PrimitiveBatch::Backdrops(range) => {
+            let backdrops = &scene.backdrops[range.clone()];
+            let reach = backdrops
+                .iter()
+                .map(PaintBackdrop::reach_bounds)
+                .reduce(|a, b| a.union(&b))?;
+            let frost = backdrops
+                .iter()
+                .map(|backdrop| backdrop.material.frost)
+                .fold(0., f32::max);
+            Some((reach, frost))
+        }
+        PrimitiveBatch::CustomMaterials { shader, range }
+            if scene
+                .material_shaders
+                .get(*shader)
+                .is_some_and(|shader| shader.reads_backdrop) =>
+        {
+            let materials = &scene.custom_materials[range.clone()];
+            let reach = materials
+                .iter()
+                .map(PaintCustomMaterial::reach_bounds)
+                .reduce(|a, b| a.union(&b))?;
+            let blur = materials
+                .iter()
+                .map(|material| material.material.reach)
+                .fold(0., f32::max);
+            Some((reach, blur))
+        }
+        _ => None,
+    }
+}
+
 /// How many quads the opaque pass draws: those drawn before the first backdrop batch, or all of them.
 ///
 /// The opaque pass draws ahead of every batch, so an opaque quad painted over a backdrop would already be in the
@@ -44,7 +84,8 @@ pub(crate) fn opaque_quad_limit(
     let mut drawn = 0;
     for batch in batches {
         match batch {
-            PrimitiveBatch::Backdrops(_) => return drawn,
+            // A custom material may read the backdrop too (patch 0154).
+            PrimitiveBatch::Backdrops(_) | PrimitiveBatch::CustomMaterials { .. } => return drawn,
             PrimitiveBatch::Quads(range) => drawn += range.len(),
             _ => {}
         }
@@ -78,12 +119,20 @@ pub(crate) fn capture(backdrops: &[PaintBackdrop], target: [u32; 2]) -> Option<C
         .iter()
         .map(PaintBackdrop::reach_bounds)
         .reduce(|a, b| a.union(&b))?;
-    let levels = levels_for(
-        backdrops
-            .iter()
-            .map(|backdrop| backdrop.material.frost)
-            .fold(0., f32::max),
-    );
+    let frost = backdrops
+        .iter()
+        .map(|backdrop| backdrop.material.frost)
+        .fold(0., f32::max);
+    capture_reach(reach, frost, target)
+}
+
+/// What a batch reading `reach` with blur up to `blur` captures ([`capture`]'s rule for any reading batch).
+pub(crate) fn capture_reach(
+    reach: Bounds<ScaledPixels>,
+    blur: f32,
+    target: [u32; 2],
+) -> Option<Capture> {
+    let levels = levels_for(blur);
     let grid = 1u32 << levels;
     let [width, height] = target.map(|v| v as f32);
     let left = reach.origin.x.0.clamp(0., width).floor() as u32;

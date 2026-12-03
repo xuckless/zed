@@ -28,7 +28,7 @@ use crate::{
     WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
-use crate::{Backdrop, CornerShape, MaterialTier, PaintBackdrop};
+use crate::{Backdrop, CornerShape, MaterialTier, PaintBackdrop, PaintCustomMaterial};
 use crate::gestures::{
     BackGestureSource, PanAxes, PinchArena, PinchChange, RecognizedTouchGesture,
     TouchGestureRecognizer,
@@ -1528,6 +1528,8 @@ pub struct Window {
     pub(crate) next_frame: Frame,
     /// See [`Window::material_tier`].
     material_tier: MaterialTier,
+    /// When the window opened: custom materials' time counts from here.
+    opened_at: Instant,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: u64,
@@ -2836,6 +2838,7 @@ impl Window {
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             // Set from the renderer and the app at the start of every draw, before anything paints.
             material_tier: MaterialTier::Solid,
+            opened_at: Instant::now(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
@@ -4563,6 +4566,7 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        self.next_frame.scene.material_shaders = cx.material_shaders.clone();
         self.next_frame.scene.native_views_attached = self
             .native_views
             .iter()
@@ -5842,21 +5846,39 @@ impl Window {
 
         let opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
-        let material = match backdrop {
-            Backdrop::Material(material) => material,
-        };
-        let material = material
-            .opacity(material.opacity * opacity)
-            .scale(scale_factor);
-        self.next_frame.scene.insert_primitive(PaintBackdrop {
-            order: 0,
-            tier: self.material_tier,
-            corner_shape,
-            bounds: self.snap_bounds(bounds),
-            content_mask: self.snapped_content_mask(),
-            corner_radii: corner_radii.scale(scale_factor),
-            material,
-        });
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii.scale(scale_factor);
+        match backdrop {
+            Backdrop::Material(material) => {
+                self.next_frame.scene.insert_primitive(PaintBackdrop {
+                    order: 0,
+                    tier: self.material_tier,
+                    corner_shape,
+                    bounds,
+                    content_mask,
+                    corner_radii,
+                    material: material
+                        .opacity(material.opacity * opacity)
+                        .scale(scale_factor),
+                })
+            }
+            Backdrop::Custom(material) => {
+                self.next_frame.scene.insert_primitive(PaintCustomMaterial {
+                    order: 0,
+                    tier: self.material_tier,
+                    corner_shape,
+                    bounds,
+                    content_mask,
+                    corner_radii,
+                    material: material
+                        .opacity(material.opacity * opacity)
+                        .reach(material.reach * scale_factor),
+                    time: self.opened_at.elapsed().as_secs_f32(),
+                    scale: scale_factor,
+                })
+            }
+        }
     }
 
     /// How much of a backdrop material this window draws ([`crate::tier`]): from its renderer's GPU tier, the app's

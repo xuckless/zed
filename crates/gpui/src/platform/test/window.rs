@@ -6,7 +6,7 @@ use crate::{
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
-use crate::{GpuTier, PaintBackdrop};
+use crate::{GpuTier, PaintBackdrop, PaintCustomMaterial};
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -74,6 +74,7 @@ pub(crate) struct TestWindowState {
     pub(crate) a11y: super::a11y::TestA11y,
     gpu_tier: GpuTier,
     backdrops: Vec<PaintBackdrop>,
+    custom_materials: Vec<PaintCustomMaterial>,
 }
 
 #[derive(Clone)]
@@ -142,6 +143,7 @@ impl TestWindow {
             haptics: Vec::new(),
             gpu_tier: GpuTier::None,
             backdrops: Vec::new(),
+            custom_materials: Vec::new(),
             virtual_keyboard_dismissals: 0,
             composition_ends: 0,
             moved_callback: None,
@@ -266,6 +268,11 @@ impl TestWindow {
     /// The backdrop materials in the last frame drawn, in drawing order. Solid ones are quads, so never here.
     pub fn backdrops(&self) -> Vec<PaintBackdrop> {
         self.0.lock().backdrops.clone()
+    }
+
+    /// The custom materials in the last frame drawn, in drawing order. Solid ones are quads, so never here.
+    pub fn custom_materials(&self) -> Vec<PaintCustomMaterial> {
+        self.0.lock().custom_materials.clone()
     }
 
     /// The haptics GPUI played on this window, oldest first.
@@ -777,6 +784,7 @@ impl PlatformWindow for TestWindow {
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
         state.backdrops.clone_from(&scene.backdrops);
+        state.custom_materials.clone_from(&scene.custom_materials);
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();

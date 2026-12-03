@@ -9,7 +9,9 @@ use crate::{
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree, window::DevicePaintTransform,
 };
-use crate::{CornerShape, MaterialTier, PaintBackdrop};
+use crate::{
+    CornerShape, MaterialShaders, MaterialTier, PaintBackdrop, PaintCustomMaterial, ShaderId,
+};
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
@@ -67,6 +69,9 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     pub backdrops: Vec<PaintBackdrop>,
+    pub custom_materials: Vec<PaintCustomMaterial>,
+    /// The app's material shaders, which `custom_materials` name.
+    pub material_shaders: MaterialShaders,
     /// The clipped bounds of the native views painted so far, so a backdrop
     /// painted over one can draw solid: the renderer can't read the view.
     native_view_bounds: Vec<Bounds<ScaledPixels>>,
@@ -98,6 +103,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.backdrops.clear();
+        self.custom_materials.clear();
         self.native_view_bounds.clear();
         self.animations.clear();
         self.paint_animations.clear();
@@ -161,7 +167,7 @@ impl Scene {
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::Backdrop,
+            max_shared_kind: PrimitiveKind::CustomMaterial,
             keeps_paint_order: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer);
@@ -226,7 +232,7 @@ impl Scene {
         };
         let mut bounds = first.order_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::Backdrop;
+        let mut max_shared_kind = PrimitiveKind::CustomMaterial;
         for primitive in &primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.order_bounds());
@@ -266,6 +272,15 @@ impl Scene {
                     .any(|view| view.intersects(&backdrop.reach_bounds()));
                 if backdrop.tier == MaterialTier::Solid || over_native_view {
                     primitive = Primitive::Quad(backdrop.fallback_quad());
+                }
+            }
+            Primitive::CustomMaterial(material) => {
+                let over_native_view = self
+                    .native_view_bounds
+                    .iter()
+                    .any(|view| view.intersects(&material.reach_bounds()));
+                if material.tier == MaterialTier::Solid || over_native_view {
+                    primitive = Primitive::Quad(material.fallback_quad());
                 }
             }
             _ => {}
@@ -327,6 +342,9 @@ impl Scene {
             Primitive::Backdrop(backdrop) => {
                 self.backdrops.push(PaintBackdrop { order, ..backdrop })
             }
+            Primitive::CustomMaterial(material) => self
+                .custom_materials
+                .push(PaintCustomMaterial { order, ..material }),
         }
     }
 
@@ -374,6 +392,10 @@ impl Scene {
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
         self.backdrops.sort_by_key(|backdrop| backdrop.order);
+        // Within a draw order, one batch per shader.
+        sort_in_place(&mut self.custom_materials, keys, |material| {
+            (material.order, material.material.shader.0 as u32)
+        });
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -442,6 +464,8 @@ impl Scene {
             native_views_iter: self.native_views.iter().peekable(),
             backdrops_start: 0,
             backdrops_iter: self.backdrops.iter().peekable(),
+            custom_materials_start: 0,
+            custom_materials_iter: self.custom_materials.iter().peekable(),
         }
     }
 }
@@ -516,9 +540,11 @@ pub(crate) enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     NativeView,
-    /// Last, so a backdrop sharing a draw order is drawn over everything else
-    /// in it, which it reads.
+    /// After every kind it may read, so a backdrop sharing a draw order is
+    /// drawn over everything else in it, which it reads.
     Backdrop,
+    /// Last, for the same reason as `Backdrop`.
+    CustomMaterial,
 }
 
 impl PrimitiveKind {
@@ -542,7 +568,7 @@ impl PrimitiveKind {
     /// what is drawn before it, a backdrop reads it. One row per kind.
     fn keeps_paint_order(self) -> bool {
         match self {
-            Self::NativeView | Self::Backdrop => true,
+            Self::NativeView | Self::Backdrop | Self::CustomMaterial => true,
             Self::Shadow
             | Self::Quad
             | Self::Path
@@ -575,6 +601,7 @@ pub enum Primitive {
     Surface(PaintSurface),
     NativeView(PaintNativeView),
     Backdrop(PaintBackdrop),
+    CustomMaterial(PaintCustomMaterial),
 }
 
 #[expect(missing_docs)]
@@ -591,6 +618,7 @@ impl Primitive {
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
             Primitive::Backdrop(_) => PrimitiveKind::Backdrop,
+            Primitive::CustomMaterial(_) => PrimitiveKind::CustomMaterial,
         }
     }
 
@@ -606,6 +634,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::Backdrop(backdrop) => &backdrop.bounds,
+            Primitive::CustomMaterial(material) => &material.bounds,
         }
     }
 
@@ -635,6 +664,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::Backdrop(backdrop) => &backdrop.content_mask,
+            Primitive::CustomMaterial(material) => &material.content_mask,
         }
     }
 
@@ -643,6 +673,7 @@ impl Primitive {
     fn order_bounds(&self) -> Bounds<ScaledPixels> {
         match self {
             Primitive::Backdrop(backdrop) => backdrop.reach_bounds(),
+            Primitive::CustomMaterial(material) => material.reach_bounds(),
             _ => self.clipped_bounds(),
         }
     }
@@ -676,6 +707,8 @@ struct BatchIterator<'a> {
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
     backdrops_start: usize,
     backdrops_iter: Peekable<slice::Iter<'a, PaintBackdrop>>,
+    custom_materials_start: usize,
+    custom_materials_iter: Peekable<slice::Iter<'a, PaintCustomMaterial>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -721,6 +754,12 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.backdrops_iter.peek().map(|backdrop| backdrop.order),
                 PrimitiveKind::Backdrop,
+            ),
+            (
+                self.custom_materials_iter
+                    .peek()
+                    .map(|material| material.order),
+                PrimitiveKind::CustomMaterial,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -897,6 +936,27 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.backdrops_start = backdrops_end;
                 Some(PrimitiveBatch::Backdrops(backdrops_start..backdrops_end))
             }
+            PrimitiveKind::CustomMaterial => {
+                let shader = self.custom_materials_iter.peek()?.material.shader;
+                let start = self.custom_materials_start;
+                let mut end = start + 1;
+                self.custom_materials_iter.next();
+                while self
+                    .custom_materials_iter
+                    .next_if(|material| {
+                        (material.order, batch_kind) < max_order_and_kind
+                            && material.material.shader == shader
+                    })
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.custom_materials_start = end;
+                Some(PrimitiveBatch::CustomMaterials {
+                    shader,
+                    range: start..end,
+                })
+            }
         }
     }
 }
@@ -933,6 +993,11 @@ pub enum PrimitiveBatch {
     NativeViews(Range<usize>),
     /// Backdrop materials, read from what was drawn before them.
     Backdrops(Range<usize>),
+    /// Custom materials drawn by one shader ([`Scene::material_shaders`]).
+    CustomMaterials {
+        shader: ShaderId,
+        range: Range<usize>,
+    },
 }
 
 impl PrimitiveBatch {
@@ -967,6 +1032,13 @@ impl PrimitiveBatch {
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
             Self::Backdrops(range) => format!("backdrops ({})", range.len()),
+            Self::CustomMaterials { shader, range } => {
+                format!(
+                    "custom materials ({}) of shader {:x}",
+                    range.len(),
+                    shader.0
+                )
+            }
         }
     }
 }
@@ -1735,6 +1807,109 @@ mod tests {
         }
     }
 
+    /// A custom material 10 px square at `x`, drawn by shader `shader` at `tier`, reaching `reach` around it.
+    fn custom(x: f32, shader: u64, reach: f32, tier: MaterialTier) -> PaintCustomMaterial {
+        PaintCustomMaterial {
+            order: 0,
+            tier,
+            corner_shape: CornerShape::Circular,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+            material: crate::CustomMaterial::new(ShaderId(shader), Hsla::default()).reach(reach),
+            time: 0.,
+            scale: 1.,
+        }
+    }
+
+    #[test]
+    fn custom_materials_are_drawn_where_they_were_painted() {
+        use MaterialTier::*;
+        enum Paint {
+            Quad(f32),
+            NativeView(f32),
+            Custom(f32, u64, f32, MaterialTier),
+            PushLayer,
+            PopLayer,
+        }
+        use Paint::*;
+        // (name, paint calls, batches drawn). A custom material keeps paint order as a backdrop does: it may read
+        // what is drawn before it within its reach.
+        let rows: &[(&str, &[Paint], &[&str])] = &[
+            (
+                "a custom material is drawn over what was painted before it",
+                &[Quad(0.), Custom(0., 0xa, 0., Full)],
+                &["quads (1)", "custom materials (1) of shader a"],
+            ),
+            (
+                "what is painted after a custom material covers it",
+                &[Custom(0., 0xa, 0., Full), Quad(0.)],
+                &["custom materials (1) of shader a", "quads (1)"],
+            ),
+            (
+                "a custom material reads what was painted beside it within its reach",
+                &[Quad(15.), Custom(0., 0xa, 8., Blur)],
+                &["quads (1)", "custom materials (1) of shader a"],
+            ),
+            (
+                "custom materials of one shader side by side are drawn in one batch",
+                &[Custom(0., 0xa, 0., Full), Custom(40., 0xa, 0., Full)],
+                &["custom materials (2) of shader a"],
+            ),
+            (
+                "each shader is drawn in its own batch",
+                &[Custom(0., 0xa, 0., Full), Custom(40., 0xb, 0., Full)],
+                &[
+                    "custom materials (1) of shader a",
+                    "custom materials (1) of shader b",
+                ],
+            ),
+            (
+                "a custom material splits the layer it is painted in",
+                &[
+                    PushLayer,
+                    Quad(0.),
+                    Custom(0., 0xa, 0., Full),
+                    Quad(0.),
+                    PopLayer,
+                ],
+                &["quads (1)", "custom materials (1) of shader a", "quads (1)"],
+            ),
+            (
+                "a solid custom material is its fallback quad",
+                &[Custom(0., 0xa, 0., Solid)],
+                &["quads (1)"],
+            ),
+            (
+                "a custom material over a native view painted before it is its fallback quad",
+                &[NativeView(0.), Custom(0., 0xa, 0., Full)],
+                &["native views (1)", "quads (1)"],
+            ),
+        ];
+        for (name, paints, expected) in rows {
+            let mut scene = Scene::default();
+            for paint_call in *paints {
+                match *paint_call {
+                    Quad(x) => scene.insert_primitive(quad(x)),
+                    NativeView(x) => scene.insert_primitive(PaintNativeView {
+                        order: 0,
+                        id: NativeViewId::for_test(1),
+                        hitbox_id: HitboxId::placeholder(),
+                        bounds: square(x),
+                        content_mask: ContentMask { bounds: square(x) },
+                        background: Hsla::default(),
+                    }),
+                    Custom(x, shader, reach, tier) => {
+                        scene.insert_primitive(custom(x, shader, reach, tier))
+                    }
+                    PushLayer => scene.push_layer(),
+                    PopLayer => scene.pop_layer(),
+                }
+            }
+            assert_eq!(batch_labels(&mut scene), *expected, "{name}");
+        }
+    }
+
     #[test]
     fn a_solid_backdrop_draws_its_fallback_colour_in_its_shape() {
         let mut solid = backdrop(0., 0., MaterialTier::Solid);
@@ -1772,6 +1947,7 @@ mod tests {
             (Surface, false),
             (NativeView, true),
             (Backdrop, true),
+            (CustomMaterial, true),
         ];
         for (kind, keeps) in rows {
             assert_eq!(kind.keeps_paint_order(), keeps, "{kind:?}");

@@ -34,6 +34,8 @@ use parking_lot::Mutex;
 
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
+mod custom_material;
+
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
 #[cfg(feature = "runtime_shaders")]
@@ -150,6 +152,8 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// Draws custom materials (the app's material shaders).
+    custom_materials: custom_material::CustomMaterialRenderer,
 }
 
 impl MetalRenderer {
@@ -418,6 +422,7 @@ impl MetalRenderer {
             core_video_texture_cache,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
+            custom_materials: Default::default(),
         })
     }
 
@@ -508,7 +513,7 @@ impl MetalRenderer {
         }
         // A backdrop copies what the frame drew under it out of the drawable, so a window that shows one keeps its
         // drawables readable from then on.
-        if !scene.backdrops.is_empty() && layer.framebufferOnly() {
+        if backdrop::next_read(scene, None).is_some() && layer.framebufferOnly() {
             layer.setFramebufferOnly(false);
         }
         let with_transaction = self.presents_with_transaction || places_native_views;
@@ -754,6 +759,8 @@ impl MetalRenderer {
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
+        self.custom_materials
+            .prepare(&self.device, scene, MTLPixelFormat::BGRA8Unorm);
 
         let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
@@ -771,8 +778,9 @@ impl MetalRenderer {
         let depth_scale = quad_depth_scale(scene.quads.len());
         bind_globals(&command_encoder, &viewport_size, &depth_scale);
 
-        // Each pass segment a backdrop batch ends draws its own opaque quads (metal_backdrop.rs).
-        let quads_below = backdrop::quads_below(&scene.quads, scene.backdrops.first());
+        // Each pass segment a reading batch ends draws its own opaque quads (metal_backdrop.rs).
+        self.backdrops.start_frame(self.opaque);
+        let quads_below = backdrop::quads_below(&scene.quads, backdrop::next_read(scene, None));
         self.draw_opaque_quads(0..quads_below, instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
@@ -796,6 +804,28 @@ impl MetalRenderer {
                 zfar,
             });
 
+            // A batch that reads the frame drawn before it (backdrops, custom materials reading the backdrop).
+            if let Some(read) = backdrop::reads(scene, &batch) {
+                let next_quads = quad_cursor as usize
+                    ..backdrop::quads_below(
+                        &scene.quads,
+                        backdrop::next_read(scene, Some(read.last)),
+                    );
+                command_encoder = self.draw_backdrops(
+                    batch,
+                    read,
+                    scene,
+                    instance_bindings,
+                    command_encoder,
+                    &command_buffer,
+                    texture,
+                    viewport_size,
+                    depth_scale,
+                    next_quads,
+                    znear,
+                )?;
+                continue;
+            }
             match batch {
                 PrimitiveBatch::Shadows(range) => {
                     self.draw_shadows(range, instance_bindings, &command_encoder)
@@ -849,22 +879,21 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
-                PrimitiveBatch::Backdrops(range) => {
-                    let next_quads = quad_cursor as usize
-                        ..backdrop::quads_below(&scene.quads, scene.backdrops.get(range.end));
-                    command_encoder = self.draw_backdrops(
-                        range,
-                        scene,
-                        instance_bindings,
-                        command_encoder,
-                        &command_buffer,
-                        texture,
-                        viewport_size,
-                        depth_scale,
-                        next_quads,
-                        znear,
-                    )?;
-                }
+                // A backdrop batch reads (above); only an empty one gets here, and draws nothing.
+                PrimitiveBatch::Backdrops(_) => {}
+                // Custom materials that don't read the backdrop.
+                PrimitiveBatch::CustomMaterials { shader, range } => self.custom_materials.draw(
+                    &command_encoder,
+                    scene,
+                    shader,
+                    range,
+                    MTLPixelFormat::BGRA8Unorm,
+                    [
+                        i32::from(viewport_size.width) as f32,
+                        i32::from(viewport_size.height) as f32,
+                    ],
+                    None,
+                ),
                 // Kinds newer than this renderer draw nothing.
                 _ => {}
             }

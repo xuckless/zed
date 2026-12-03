@@ -65,7 +65,11 @@ fn opaque_prepass_segments_end_at_each_backdrop() {
         ("a backdrop above every quad", Some(at(9)), 5),
     ];
     for (name, backdrop, expected) in rows {
-        assert_eq!(quads_below(&quads, backdrop.as_ref()), expected, "{name}");
+        assert_eq!(
+            quads_below(&quads, backdrop.as_ref().map(|b| b.order)),
+            expected,
+            "{name}"
+        );
     }
 }
 
@@ -136,7 +140,9 @@ fn a_batch_captures_only_what_it_reads() {
         ("an empty batch reads nothing", vec![], 0, None),
     ];
     for (name, batch, levels, expected) in rows {
-        assert_eq!(capture_rect(&batch, target, levels), expected, "{name}");
+        let rect =
+            read(&batch, backdrop_read).and_then(|read| capture_rect(read.area, target, levels));
+        assert_eq!(rect, expected, "{name}");
     }
 }
 

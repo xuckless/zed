@@ -217,6 +217,14 @@ impl DevicePaintTransform {
                 backdrop.corner_radii = self.corners(backdrop.corner_radii);
                 backdrop.material = backdrop.material.scale(self.length(ScaledPixels(1.)).0);
             }
+            Primitive::CustomMaterial(material) => {
+                let factor = self.length(ScaledPixels(1.)).0;
+                material.bounds = self.bounds(material.bounds);
+                material.content_mask = self.mask(material.content_mask);
+                material.corner_radii = self.corners(material.corner_radii);
+                material.material.reach *= factor;
+                material.scale *= factor;
+            }
         }
     }
 }

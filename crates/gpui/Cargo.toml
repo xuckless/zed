@@ -78,6 +78,7 @@ image.workspace = true
 inventory.workspace = true
 itertools.workspace = true
 log.workspace = true
+naga = { version = "30", features = ["wgsl-in"] }
 num_cpus = "1.13"
 parking = "2.0.0"
 parking_lot.workspace = true
@@ -141,6 +142,9 @@ dioxus-devtools-types = { version = "=0.7.10", optional = true }
 smol = { workspace = true, optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+naga = { version = "30", features = ["msl-out"] }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.3.4", features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
@@ -163,6 +167,7 @@ libc.workspace = true
 
 
 [target.'cfg(target_os = "windows")'.dependencies]
+naga = { version = "30", features = ["hlsl-out"] }
 windows = { workspace = true, features = [
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
@@ -180,6 +185,7 @@ web-time.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 gpui_util.workspace = true
 lyon_extra = "1.1.0"
+naga = { version = "30", features = ["wgsl-in", "msl-out", "hlsl-out"] }
 rand = { workspace = true, default-features = true }
 scheduler = { workspace = true, features = ["test-support"] }
 

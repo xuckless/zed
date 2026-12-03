@@ -25,6 +25,7 @@ use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, Sh
 use crate::*;
 
 mod backdrop_plan;
+mod custom_material;
 mod directx_backdrop;
 pub(crate) mod native_view_host;
 mod native_view_surface;
@@ -100,6 +101,8 @@ struct DirectXRenderPipelines {
     poly_sprites: PipelineState<PolychromeSprite>,
     native_view_holes: PipelineState<NativeViewHole>,
     backdrops: directx_backdrop::BackdropPipelines,
+    /// Custom materials (the app's material shaders, patch 0154), compiled on the device these pipelines belong to.
+    custom_materials: custom_material::CustomMaterialRenderer,
 }
 
 struct DirectXGlobalElements {
@@ -412,6 +415,11 @@ impl DirectXRenderer {
             opaque_quad_limit,
         )?;
         self.upload_scene_buffers(scene)?;
+        if let Some(devices) = &self.devices {
+            self.pipelines
+                .custom_materials
+                .prepare(&devices.device, scene, RENDER_TARGET_FORMAT)?;
+        }
 
         let annotation = self
             .devices
@@ -475,6 +483,12 @@ impl DirectXRenderer {
                 PrimitiveBatch::Backdrops(range) => self.draw_backdrops(
                     scene,
                     range.clone(),
+                    quad_depth(quad_cursor, depth_scale),
+                    &behind,
+                ),
+                PrimitiveBatch::CustomMaterials { .. } => self.draw_custom_materials(
+                    scene,
+                    &batch,
                     quad_depth(quad_cursor, depth_scale),
                     &behind,
                 ),
@@ -1080,6 +1094,7 @@ impl DirectXRenderPipelines {
             poly_sprites,
             native_view_holes,
             backdrops,
+            custom_materials: Default::default(),
         })
     }
 }

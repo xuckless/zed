@@ -14,8 +14,8 @@
 use super::InstanceBinding;
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    Bounds, DevicePixels, PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch,
-    ScaledPixels, Scene, Size,
+    Bounds, DevicePixels, MaterialUniforms, PaintBackdrop, PaintCustomMaterial, PaintedPath,
+    PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size,
 };
 use gpui_util::collections::FxHasher;
 use smallvec::SmallVec;
@@ -149,6 +149,53 @@ pub(super) fn capture_rect(
     })
 }
 
+/// What a batch reads of the frame drawn before it: the union of its primitives' reach and the deepest blur it
+/// reads, device pixels.
+pub(super) struct Reads {
+    reach: Option<Bounds<ScaledPixels>>,
+    blur: f32,
+}
+
+/// What `batch` reads of the frame drawn before it, or `None` for a batch that reads nothing: backdrops, and custom
+/// materials whose shader calls `backdrop` (patch 0154), which blur by up to their reach. One arm per kind that
+/// reads; every such batch is a step with its own capture and pyramid.
+pub(super) fn reads(scene: &Scene, batch: &PrimitiveBatch) -> Option<Reads> {
+    match batch {
+        PrimitiveBatch::Backdrops(range) => {
+            let backdrops = &scene.backdrops[range.clone()];
+            Some(Reads {
+                reach: backdrops
+                    .iter()
+                    .map(PaintBackdrop::reach_bounds)
+                    .reduce(|union, reach| union.union(&reach)),
+                blur: backdrops
+                    .iter()
+                    .map(|backdrop| backdrop.material.frost)
+                    .fold(0.0, f32::max),
+            })
+        }
+        PrimitiveBatch::CustomMaterials { shader, range }
+            if scene
+                .material_shaders
+                .get(*shader)
+                .is_some_and(|shader| shader.reads_backdrop) =>
+        {
+            let materials = &scene.custom_materials[range.clone()];
+            Some(Reads {
+                reach: materials
+                    .iter()
+                    .map(PaintCustomMaterial::reach_bounds)
+                    .reduce(|union, reach| union.union(&reach)),
+                blur: materials
+                    .iter()
+                    .map(|material| material.material.reach)
+                    .fold(0.0, f32::max),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Whether a batch must capture, given what its pyramid holds.
 fn action(held: Option<Held>, rect: Option<PixelRect>, levels: u32, hash: u64) -> Action {
     match (rect, held) {
@@ -245,7 +292,9 @@ impl BackdropRenderer {
     ) -> FramePlan {
         self.steps.clear();
         let quad_count = scene.quads.len() as u32;
-        if scene.backdrops.is_empty() {
+        let reads_any = !(scene.backdrops.is_empty() && scene.custom_materials.is_empty())
+            && scene.batches().any(|batch| reads(scene, &batch).is_some());
+        if !reads_any {
             self.target = None;
             return FramePlan {
                 opaque_cut: quad_count,
@@ -263,22 +312,16 @@ impl BackdropRenderer {
         };
         let resources = self.resources.insert(resources);
 
-        // Each batch's capture rect, from its backdrops' reach and deepest frost.
+        // Each reading batch's capture rect, from its reach and deepest blur.
         let mut quad_cursor = 0u32;
         for batch in scene.batches() {
-            match batch {
-                PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
-                PrimitiveBatch::Backdrops(range) => {
-                    let backdrops = &scene.backdrops[range];
-                    let frost = backdrops
-                        .iter()
-                        .map(|backdrop| backdrop.material.frost)
-                        .fold(0.0, f32::max);
-                    let levels = levels_for(frost);
-                    let reach = backdrops
-                        .iter()
-                        .map(|backdrop| backdrop.reach_bounds())
-                        .reduce(|union, reach| union.union(&reach));
+            if let PrimitiveBatch::Quads(range) = &batch {
+                quad_cursor += range.len() as u32;
+            }
+            match reads(scene, &batch) {
+                None => {}
+                Some(Reads { reach, blur }) => {
+                    let levels = levels_for(blur);
                     let rect = reach.and_then(|reach| capture_rect(reach, frame, levels));
                     self.steps.push(Step {
                         rect: rect.unwrap_or_default(),
@@ -293,7 +336,6 @@ impl BackdropRenderer {
                         slot: 0,
                     });
                 }
-                _ => {}
             }
         }
 
@@ -485,6 +527,24 @@ impl BackdropRenderer {
         }
     }
 
+    /// The pyramid's bind group layout, which custom materials that read the backdrop bind as their group 1. Present
+    /// once a frame read the backdrop.
+    pub fn pyramid_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.resources.as_ref().map(|resources| &resources.layout)
+    }
+
+    /// Batch `step`'s pyramid group and the offset of its capture parameters, for custom materials that read it.
+    /// `None` when the batch is off screen.
+    pub fn pyramid(&self, step: usize) -> Option<(&wgpu::BindGroup, wgpu::DynamicOffset)> {
+        let (resources, step_data) = (self.resources.as_ref()?, self.steps.get(step)?);
+        (step_data.action != Action::Skip).then(|| {
+            (
+                &resources.pyramids[step].material_group,
+                resources.uniform_offset(step_data.slot),
+            )
+        })
+    }
+
     /// Draws batch `step`'s materials into the pass.
     pub fn draw(
         &self,
@@ -611,6 +671,7 @@ fn hash_steps(
 
     let mut next = 0;
     for batch in scene.batches() {
+        let reading = reads(scene, &batch).is_some();
         let (hashers, rects) = (&mut hashers[next..], &rects[next..]);
         match batch {
             PrimitiveBatch::Quads(range) => {
@@ -665,6 +726,29 @@ fn hash_steps(
                     feed(later, &rects[1..], backdrop.reach_bounds(), &bytes);
                 }
                 next += 1;
+            }
+            // A custom material is fed as its uniforms and shader (which are all it draws from), after its own
+            // capture when it reads one.
+            PrimitiveBatch::CustomMaterials { shader, range } => {
+                let (own, hashers, rects) = match reading {
+                    true => {
+                        let Some((own, later)) = hashers.split_first_mut() else {
+                            continue;
+                        };
+                        let hash = own.finish();
+                        steps[next].hash = hash;
+                        next += 1;
+                        (hash, later, &rects[1..])
+                    }
+                    false => (0, hashers, rects),
+                };
+                for material in &scene.custom_materials[range] {
+                    let uniforms = MaterialUniforms::new(material, [0.0, 0.0], false);
+                    let mut bytes: SmallVec<[u8; 256]> = SmallVec::from_slice(uniforms.as_bytes());
+                    bytes.extend_from_slice(&shader.0.to_le_bytes());
+                    bytes.extend_from_slice(&own.to_le_bytes());
+                    feed(hashers, rects, material.reach_bounds(), &bytes);
+                }
             }
             // Surfaces are not drawn by this renderer; later kinds are fed when they are.
             _ => {}

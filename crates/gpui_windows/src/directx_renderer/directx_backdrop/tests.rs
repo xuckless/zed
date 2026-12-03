@@ -18,7 +18,7 @@ const YELLOW: Hsla = hsla(1. / 6., 1., 0.5, 1.);
 const GREEN: Hsla = hsla(1. / 3., 1., 0.5, 1.);
 const BLUE: Hsla = hsla(2. / 3., 1., 0.5, 1.);
 
-fn renderer(target: [u32; 2]) -> Result<DirectXRenderer> {
+pub(in crate::directx_renderer) fn renderer(target: [u32; 2]) -> Result<DirectXRenderer> {
     let directx_devices = DirectXDevices::new()?;
     let devices = DirectXRendererDevices::new(&directx_devices, false)?;
     let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
@@ -51,7 +51,7 @@ fn goldens() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../goldens/material")
 }
 
-fn bounds(rect: [f32; 4]) -> Bounds<ScaledPixels> {
+pub(in crate::directx_renderer) fn bounds(rect: [f32; 4]) -> Bounds<ScaledPixels> {
     Bounds::new(
         point(ScaledPixels(rect[0]), ScaledPixels(rect[1])),
         size(ScaledPixels(rect[2]), ScaledPixels(rect[3])),
@@ -64,7 +64,7 @@ fn whole_target(target: [u32; 2]) -> ContentMask<ScaledPixels> {
     }
 }
 
-fn quad(rect: [f32; 4], color: Hsla, target: [u32; 2]) -> Quad {
+pub(in crate::directx_renderer) fn quad(rect: [f32; 4], color: Hsla, target: [u32; 2]) -> Quad {
     Quad {
         bounds: bounds(rect),
         content_mask: whole_target(target),

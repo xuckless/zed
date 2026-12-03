@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod backdrop;
+mod custom_material;
 mod native_view_hole;
 pub use native_view_hole::{NativeViewSupport, NativeViewsUnsupported};
 
@@ -256,6 +257,8 @@ struct WgpuRendererCore {
     native_view_hole_inset: ScaledPixels,
     /// Draws backdrop materials (patch 0151).
     backdrops: backdrop::BackdropRenderer,
+    /// Draws custom materials, the app's material shaders (patch 0154).
+    custom_materials: custom_material::CustomMaterialRenderer,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -1418,6 +1421,7 @@ impl WgpuRendererCore {
             depth_texture: None,
             native_view_hole_inset: ScaledPixels(0.),
             backdrops: backdrop::BackdropRenderer::default(),
+            custom_materials: custom_material::CustomMaterialRenderer::default(),
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1554,6 +1558,18 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        let material_target = custom_material::Target {
+            device: &self.resources.device,
+            format: target.texture.format(),
+            premultiplied_alpha,
+            pyramid_layout: self.backdrops.pyramid_layout(),
+        };
+        self.custom_materials.prepare(
+            &material_target,
+            &self.resources.queue,
+            scene,
+            [size.width.0 as f32, size.height.0 as f32],
+        );
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1612,6 +1628,36 @@ impl WgpuRendererCore {
                     minimum_depth,
                     maximum_depth,
                 );
+
+                // A batch that reads what was drawn before it (backdrops, and custom materials that read the
+                // backdrop) is a step: the pass ends there for its capture and resumes. Nothing drawn after it is
+                // behind a prepass quad (the prepass stopped at the first capture), so the resumed pass starts its
+                // depth over.
+                let step = backdrop::reads(scene, &batch).map(|_| {
+                    backdrop_step += 1;
+                    backdrop_step - 1
+                });
+                if let Some(step) = step
+                    && self.backdrops.captures(step)
+                {
+                    drop(pass);
+                    self.backdrops.capture(&mut encoder, step, target.texture);
+                    pass = begin_frame_pass(
+                        &mut encoder,
+                        frame_view,
+                        depth_view,
+                        wgpu::LoadOp::Load,
+                    );
+                    pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                    pass.set_viewport(
+                        0.0,
+                        0.0,
+                        viewport_width,
+                        viewport_height,
+                        minimum_depth,
+                        maximum_depth,
+                    );
+                }
 
                 match batch {
                     PrimitiveBatch::Quads(range) => {
@@ -1693,34 +1739,26 @@ impl WgpuRendererCore {
                             self.draw_instances(holes, pipeline, instance_range(range), &mut pass);
                         }
                     }
-                    // A backdrop reads what was drawn before it: the pass ends there for its capture and
-                    // resumes. Nothing drawn after it is behind a prepass quad (the prepass stopped at the first
-                    // capture), so the resumed pass starts its depth over.
                     PrimitiveBatch::Backdrops(range) => {
-                        let step = backdrop_step;
-                        backdrop_step += 1;
-                        if self.backdrops.captures(step) {
-                            drop(pass);
-                            self.backdrops.capture(&mut encoder, step, target.texture);
-                            pass = begin_frame_pass(
-                                &mut encoder,
-                                frame_view,
-                                depth_view,
-                                wgpu::LoadOp::Load,
-                            );
-                            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-                            pass.set_viewport(
-                                0.0,
-                                0.0,
-                                viewport_width,
-                                viewport_height,
-                                minimum_depth,
-                                maximum_depth,
-                            );
-                        }
-                        if let Some(instances) = &instance_bindings.backdrops {
+                        if let (Some(step), Some(instances)) = (step, &instance_bindings.backdrops) {
                             self.backdrops.draw(&mut pass, step, instances, instance_range(range));
                         }
+                    }
+                    PrimitiveBatch::CustomMaterials { shader, range } => {
+                        let material_target = custom_material::Target {
+                            device: &self.resources.device,
+                            format: target.texture.format(),
+                            premultiplied_alpha: self.resources.pipelines.premultiplied_alpha,
+                            pyramid_layout: self.backdrops.pyramid_layout(),
+                        };
+                        self.custom_materials.draw(
+                            &mut pass,
+                            scene,
+                            shader,
+                            range,
+                            &material_target,
+                            step.and_then(|step| self.backdrops.pyramid(step)),
+                        );
                     }
                     // Kinds newer than this renderer draw nothing.
                     _ => {}
@@ -2830,6 +2868,7 @@ mod tests {
     use super::*;
 
     mod backdrop;
+    mod custom_material;
     mod native_view_hole;
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,

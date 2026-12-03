@@ -48,6 +48,7 @@ mod material;
 /// The scenes and comparison every renderer's backdrop golden rows share.
 #[cfg(any(test, feature = "test-support"))]
 pub mod material_goldens;
+mod material_shader;
 mod path_builder;
 mod path_winding;
 mod platform;
@@ -146,6 +147,7 @@ pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
 pub use material::*;
+pub use material_shader::*;
 pub use path_builder::*;
 pub(crate) use path_winding::*;
 pub use platform::*;
