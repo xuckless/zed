@@ -6,7 +6,8 @@ use crate::{
     MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
     SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
     TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility, app::GpuiMode,
+    WindowAppearance, WindowBounds, WindowHandle, WindowInsets, WindowOptions, WindowVisibility,
+    app::GpuiMode,
     window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
@@ -499,6 +500,23 @@ impl TestAppContext {
     ) {
         self.test_window(window_handle)
             .simulate_decorations_change(decorations);
+    }
+
+    /// Simulates the platform changing the regions of the window that system UI and the on-screen
+    /// keyboard cover.
+    pub fn simulate_window_insets_change(&self, window_handle: AnyWindowHandle, insets: WindowInsets) {
+        self.test_window(window_handle)
+            .simulate_insets_change(insets);
+    }
+
+    /// Simulates the OS switching the window between light and dark.
+    pub fn simulate_window_appearance_change(
+        &self,
+        window_handle: AnyWindowHandle,
+        appearance: WindowAppearance,
+    ) {
+        self.test_window(window_handle)
+            .simulate_appearance_change(appearance);
     }
 
     /// Simulates connecting a display.
@@ -1039,6 +1057,17 @@ impl VisualTestContext {
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_resize(&self, size: Size<Pixels>) {
         self.simulate_window_resize(self.window, size)
+    }
+
+    /// Simulates the platform changing the regions of this window that system UI and the
+    /// on-screen keyboard cover.
+    pub fn simulate_insets_change(&self, insets: WindowInsets) {
+        self.simulate_window_insets_change(self.window, insets)
+    }
+
+    /// Simulates the OS switching this window between light and dark.
+    pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
+        self.simulate_window_appearance_change(self.window, appearance)
     }
 
     /// Simulates a change in whether the platform is presenting this window.
