@@ -192,6 +192,10 @@ pub enum CornerShape {
     /// Circular arcs, as CSS `border-radius`.
     #[default]
     Circular = 0,
+    /// Continuous corners, as iOS draws them (SwiftUI's `.continuous`): each corner is a quarter superellipse
+    /// (|x|^4 + |y|^4 = a^4) that reaches 1.528665 times the radius along each edge, at most half the shorter side,
+    /// so an edge flows into its corner without the seam a circular arc leaves. Patch 0155.
+    Continuous = 1,
 }
 
 /// How much of a backdrop material a window draws, lowest first.

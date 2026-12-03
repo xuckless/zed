@@ -4,7 +4,7 @@ use gpui::material_goldens::{
     GOLDEN_SIZE, check_golden, golden_backdrop, golden_diff, golden_quad_above, golden_rows,
     golden_scene,
 };
-use gpui::{BackdropMaterial, GpuTier, MaterialTier, PlatformHeadlessRenderer, Scene};
+use gpui::{BackdropMaterial, CornerShape, GpuTier, MaterialTier, PlatformHeadlessRenderer, Scene};
 
 /// The shared golden set: `goldens/material/` in the Parallax repository, which `scripts/patch-test.sh` links
 /// beside the scratch crates.
@@ -240,8 +240,8 @@ fn gpu_tier_rows() {
     }
 }
 
-/// Measures GPU time per 1080p frame with 0, 1 and 10 glass panes, capturing every frame and reusing (docs/material-wgpu.md,
-/// "Numbers"). GPU time is the wait from submission to completion, averaged over 120 frames after 20 warm-up frames.
+/// Measures GPU time per 1080p frame with 0, 1 and 10 glass panes, capturing every frame and reusing, and of 40
+/// rounded quads over their shadows, per corner shape (docs/material-wgpu.md, "Numbers"). GPU time is the wait from submission to completion, averaged over 120 frames after 20 warm-up frames.
 /// Run with `scripts/patch-test.sh backdrop_frame_times --ignored --nocapture`.
 #[cfg(target_os = "linux")]
 #[test]
@@ -252,8 +252,9 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
         width: DevicePixels(1920),
         height: DevicePixels(1080),
     };
-    let panes = |count: usize| -> Vec<gpui::PaintBackdrop> {
+    let panes = |count: usize, corner_shape: CornerShape| -> Vec<gpui::PaintBackdrop> {
         let mut pane = golden_backdrop(BackdropMaterial::glass(), MaterialTier::Full);
+        pane.corner_shape = corner_shape;
         pane.content_mask.bounds = Bounds::new(
             gpui::point(0.0.into(), 0.0.into()),
             gpui::size(1920.0.into(), 1080.0.into()),
@@ -281,14 +282,17 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
                 .collect(),
         }
     };
-    // A busy picture: 96 stripes and a moving marker under every pane when the frame must capture.
-    let scene = |panes: &[gpui::PaintBackdrop], tick: usize| {
-        let mut scene = Scene::default();
+    let stripes = |scene: &mut Scene| {
         for stripe in 0..96 {
             let mut color = gpui::red();
             color.h = stripe as f32 / 96.0;
             scene.insert_primitive(solid_quad(stripe as f32 * 20.0, 0.0, 20.0, 1080.0, color));
         }
+    };
+    // A busy picture: 96 stripes and a moving marker under every pane when the frame must capture.
+    let scene = |panes: &[gpui::PaintBackdrop], tick: usize| {
+        let mut scene = Scene::default();
+        stripes(&mut scene);
         let mut marker = gpui::white();
         marker.l = (tick % 2) as f32;
         for pane in panes {
@@ -306,21 +310,65 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
         scene.finish();
         scene
     };
+    // The stripes under 40 half-transparent quads (300 × 220, radius 60, a 3 pixel border), each over its blurred
+    // shadow: what a corner shape costs per pixel where it is drawn most.
+    let shapes = |corner_shape: CornerShape| {
+        let mut scene = Scene::default();
+        stripes(&mut scene);
+        for index in 0..40 {
+            let x = 20.0 + (index % 8) as f32 * 236.0;
+            let y = 20.0 + (index / 8) as f32 * 210.0;
+            let mut quad = solid_quad(x, y, 300.0, 220.0, gpui::white().opacity(0.6));
+            quad.corner_shape = corner_shape;
+            quad.corner_radii = gpui::Corners::all(60.0.into());
+            quad.border_widths = gpui::Edges::all(3.0.into());
+            quad.border_color = gpui::black();
+            let shape_bounds = quad.bounds;
+            scene.insert_primitive(gpui::Shadow {
+                order: 0,
+                blur_radius: 8.0.into(),
+                bounds: shape_bounds.dilate(24.0.into()),
+                corner_radii: gpui::Corners::default(),
+                content_mask: quad.content_mask,
+                color: gpui::black().opacity(0.4),
+                shape_bounds,
+                shape_corner_radii: quad.corner_radii,
+                inset: false.into(),
+                corner_shape,
+                pad: 0,
+            });
+            scene.insert_primitive(quad);
+        }
+        scene.finish();
+        scene
+    };
     let mut renderer = WgpuHeadlessRenderer::new()?;
     eprintln!(
         "adapter: {} ({:?})",
         renderer.core.adapter_info.name, renderer.core.adapter_info.backend
     );
-    // (row name, panes, the marker changes every frame so every batch captures)
-    for (name, count, capture) in [
-        ("no glass", 0, true),
-        ("1 pane, capturing", 1, true),
-        ("1 pane, reusing", 1, false),
-        ("10 panes, capturing", 10, true),
-        ("10 panes, reusing", 10, false),
-    ] {
-        let panes = panes(count);
-        let scenes = [scene(&panes, 0), scene(&panes, 1)];
+    use CornerShape::{Circular, Continuous};
+    // (row name, panes, the marker changes every frame so every batch captures, the panes' corner shape)
+    let glass = [
+        ("no glass", 0, true, Circular),
+        ("1 pane, capturing", 1, true, Circular),
+        ("1 pane, reusing", 1, false, Circular),
+        ("10 panes, capturing", 10, true, Circular),
+        ("10 panes, reusing", 10, false, Circular),
+        ("10 continuous panes, capturing", 10, true, Continuous),
+        ("10 continuous panes, reusing", 10, false, Continuous),
+    ]
+    .map(|(name, count, capture, corner_shape)| {
+        let panes = panes(count, corner_shape);
+        (name, [scene(&panes, 0), scene(&panes, 1)], capture)
+    });
+    // (row name, corner shape)
+    let quads = [
+        ("40 circular quads and shadows", Circular),
+        ("40 continuous quads and shadows", Continuous),
+    ]
+    .map(|(name, corner_shape)| (name, [shapes(corner_shape), shapes(corner_shape)], false));
+    for (name, scenes, capture) in glass.into_iter().chain(quads) {
         let mut gpu = 0.0;
         for frame_index in 0..140 {
             let scene = &scenes[if capture { frame_index % 2 } else { 0 }];

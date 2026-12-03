@@ -26,6 +26,14 @@ fn prelude_corner_radius(p: vec2<f32>, radii: vec4<f32>) -> f32 {
     return select(radii.z, radii.y, p.y < 0.0);
 }
 
+// The distance to the element's edge in its corner shape (`viewport.w`: 1 is continuous).
+fn prelude_sdf(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    if (prelude_material.viewport.w == 1.0) {
+        return sd_continuous_rect(p, half_size, radius);
+    }
+    return sd_rounded_rect(p, half_size, radius);
+}
+
 @fragment
 fn prelude_fragment(input: PreludeVarying) -> @location(0) vec4<f32> {
     let m = prelude_material;
@@ -39,16 +47,16 @@ fn prelude_fragment(input: PreludeVarying) -> @location(0) vec4<f32> {
     let half_size = m.bounds.zw * 0.5;
     let p = pixel - (m.bounds.xy + half_size);
     let radius = prelude_corner_radius(p, m.radii);
-    let sdf = sd_rounded_rect(p, half_size, radius);
+    let sdf = prelude_sdf(p, half_size, radius);
     let coverage = clamp(0.5 - sdf, 0.0, 1.0);
     if (coverage <= 0.0) {
         discard;
     }
     // The gradient of the distance, by finite differences across one device pixel.
-    let dx = sd_rounded_rect(p + vec2<f32>(0.5, 0.0), half_size, radius)
-        - sd_rounded_rect(p - vec2<f32>(0.5, 0.0), half_size, radius);
-    let dy = sd_rounded_rect(p + vec2<f32>(0.0, 0.5), half_size, radius)
-        - sd_rounded_rect(p - vec2<f32>(0.0, 0.5), half_size, radius);
+    let dx = prelude_sdf(p + vec2<f32>(0.5, 0.0), half_size, radius)
+        - prelude_sdf(p - vec2<f32>(0.5, 0.0), half_size, radius);
+    let dy = prelude_sdf(p + vec2<f32>(0.0, 0.5), half_size, radius)
+        - prelude_sdf(p - vec2<f32>(0.0, 0.5), half_size, radius);
     let gradient = vec2<f32>(dx, dy);
     let length_squared = dot(gradient, gradient);
 

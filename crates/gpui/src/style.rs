@@ -715,7 +715,7 @@ impl Style {
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
 
-        window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+        window.paint_drop_shadows(bounds, corner_radii, self.corner_shape, &self.box_shadow);
 
         if let Some(backdrop) = self.backdrop {
             window.paint_backdrop(bounds, corner_radii, self.corner_shape, backdrop);
@@ -751,7 +751,7 @@ impl Style {
             );
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        window.paint_inset_shadows(bounds, corner_radii, self.corner_shape, &self.box_shadow);
 
         continuation(window, cx);
 

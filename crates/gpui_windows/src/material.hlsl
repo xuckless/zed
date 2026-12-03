@@ -97,13 +97,17 @@ float2 glass_grain(float2 p) {
     return float2(v >> 8u) / 16777216.0;
 }
 
-// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra.
-float3 glass_box(float2 p, float2 b, float radius) {
-    float r = min(radius, min(b.x, b.y));
+// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra. A continuous corner
+// (patch 0155, `corner_sdf` in shaders.hlsl) faces along its superellipse's gradient, q^3.
+float3 glass_box(float2 p, float2 b, float radius, uint corner_shape) {
+    float r = min(corner_extent(radius, corner_shape, b), min(b.x, b.y));
     float2 w = abs(p) - (b - r);
     float2 s = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
     float g = max(w.x, w.y);
     float2 q = max(w, 0.0);
+    [branch] if (g > 0.0 && corner_shape == CORNER_SHAPE_CONTINUOUS && r > 0.0) {
+        return float3(quarter_superellipse_sdf(q, float2(r, r)), s * normalize(q * q * q));
+    }
     float l = length(q);
     if (g > 0.0) {
         return float3(l - r, s * q / l);
@@ -176,7 +180,8 @@ float4 backdrop_material_fragment(BackdropFragmentInput input): SV_Target {
     float2 p = input.position.xy;
     float2 half_size = backdrop.bounds.size * 0.5;
     float2 local = p - (backdrop.bounds.origin + half_size);
-    float3 dg = glass_box(local, half_size, pick_corner_radius(local, backdrop.corner_radii));
+    float3 dg = glass_box(local, half_size, pick_corner_radius(local, backdrop.corner_radii),
+                          backdrop.tier_and_corner_shape >> 16u);
     float d = dg.x;
     float2 g = dg.yz;
     float cov = saturate(0.5 - d);

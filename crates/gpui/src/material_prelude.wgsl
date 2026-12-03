@@ -30,6 +30,20 @@ fn sd_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// `sd_rounded_rect` with continuous corners (`CornerShape::Continuous`): each corner a quarter of the superellipse
+// |x|^4 + |y|^4 = a^4, reaching a = 1.528665 times `radius` along each edge (at most half the shorter side).
+// First order, so exact on the edge and close to it within a few pixels of it.
+fn sd_continuous_rect(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    let a = min(radius * 1.528665, min(half_size.x, half_size.y));
+    let c = abs(p) - half_size + a;
+    let q = max(c, vec2<f32>(0.0));
+    let q2 = q * q;
+    let norm = sqrt(sqrt(dot(q2, q2)));
+    let slope = length(q2 * q);
+    let outside = (norm - a) * select(norm * norm * norm / slope, 1.0, slope < 1e-20);
+    return outside + min(max(c.x, c.y), 0.0);
+}
+
 // What was drawn behind the element at `pos` (logical pixels in the element, as `MaterialInput.local`), blurred
 // by `blur` logical pixels. Only what the material's reach covers was captured; reads beyond it are clamped.
 fn backdrop(pos: vec2<f32>, blur: f32) -> vec3<f32> {
@@ -48,7 +62,8 @@ fn backdrop(pos: vec2<f32>, blur: f32) -> vec3<f32> {
 
 // One material instance. Every field is a vec4, so its layout is the same in WGSL, MSL and HLSL.
 struct PreludeMaterial {
-    // Viewport width and height in device pixels, premultiplied alpha (1) or not (0), unused.
+    // Viewport width and height in device pixels, premultiplied alpha (1) or not (0), the corner shape
+    // (`CornerShape` as a number: 0 circular, 1 continuous).
     viewport: vec4<f32>,
     // Origin and size, device pixels.
     bounds: vec4<f32>,

@@ -290,7 +290,8 @@ pub const MATERIAL_BINDINGS: [MaterialBinding; 3] = [
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MaterialUniforms {
-    /// Viewport width and height (device pixels), premultiplied alpha (1) or not (0), unused.
+    /// Viewport width and height (device pixels), premultiplied alpha (1) or not (0), the corner shape
+    /// ([`crate::CornerShape`] as a number).
     pub viewport: [f32; 4],
     /// Origin and size, device pixels.
     pub bounds: [f32; 4],
@@ -322,7 +323,7 @@ impl MaterialUniforms {
                 viewport[0],
                 viewport[1],
                 premultiplied_alpha as u32 as f32,
-                0.,
+                material.corner_shape as u16 as f32,
             ],
             bounds: [
                 bounds.origin.x.0,
@@ -827,5 +828,26 @@ fn material(i: MaterialInput) -> vec4<f32> {
             (6 + MATERIAL_PARAMS) * 16
         );
         assert_eq!(std::mem::offset_of!(MaterialUniforms, params), 6 * 16);
+    }
+
+    #[test]
+    fn the_uniforms_carry_the_corner_shape() {
+        // (shape, `viewport.w`): the stage's `prelude_sdf` picks the distance by this number. One row per shape.
+        let rows = [(CornerShape::Circular, 0.), (CornerShape::Continuous, 1.)];
+        for (corner_shape, expected) in rows {
+            let material = PaintCustomMaterial {
+                order: 0,
+                tier: MaterialTier::Full,
+                corner_shape,
+                bounds: Bounds::default(),
+                content_mask: ContentMask::default(),
+                corner_radii: Corners::default(),
+                material: CustomMaterial::new(ShaderId(1), Hsla::default()),
+                time: 0.,
+                scale: 1.,
+            };
+            let uniforms = MaterialUniforms::new(&material, [64., 32.], false);
+            assert_eq!(uniforms.viewport[3], expected, "{corner_shape:?}");
+        }
     }
 }

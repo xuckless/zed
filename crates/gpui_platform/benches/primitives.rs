@@ -225,6 +225,7 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
         Kind::Shadow => window.paint_drop_shadows(
             rectangle.bounds,
             Corners::all(px(4.)),
+            Default::default(),
             &[BoxShadow {
                 color: rectangle.color,
                 offset: point(px(0.), px(2.)),

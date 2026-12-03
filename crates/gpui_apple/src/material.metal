@@ -86,12 +86,16 @@ vertex BackdropFragmentInput backdrop_material_vertex(
   return BackdropFragmentInput{to_device_position_impl(clipped.position, viewport_size), backdrop_id};
 }
 
-// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra.
-float3 backdrop_sdg_box(float2 p, float2 b, float radius) {
-  float r = min(radius, min(b.x, b.y));
+// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra. A continuous corner
+// (patch 0155, `corner_sdf` in shaders.metal) faces along its superellipse's gradient, q^3.
+float3 backdrop_sdg_box(float2 p, float2 b, float radius, uint corner_shape) {
+  float r = min(corner_extent(radius, corner_shape, b), min(b.x, b.y));
   float2 w = abs(p) - (b - r), s = float2(p.x < 0. ? -1. : 1., p.y < 0. ? -1. : 1.);
   float g = max(w.x, w.y);
   float2 q = max(w, 0.);
+  if (g > 0. && corner_shape == CORNER_SHAPE_CONTINUOUS && r > 0.) {
+    return float3(quarter_superellipse_sdf(q, float2(r)), s * normalize(q * q * q));
+  }
   float l = length(q);
   if (g > 0.) return float3(l - r, s * q / l);
   return float3(g - r, s * (w.x > w.y ? float2(1., 0.) : float2(0., 1.)));
@@ -163,7 +167,8 @@ fragment float4 backdrop_material_fragment(
   float2 p = input.position.xy;
   float2 half_size = float2(backdrop.bounds.size.width, backdrop.bounds.size.height) * .5;
   float2 local = p - float2(backdrop.bounds.origin.x, backdrop.bounds.origin.y) - half_size;
-  float3 dg = backdrop_sdg_box(local, half_size, pick_corner_radius(local, backdrop.corner_radii));
+  float3 dg = backdrop_sdg_box(local, half_size, pick_corner_radius(local, backdrop.corner_radii),
+                              backdrop.corner_shape);
   float d = dg.x;
   float2 g = dg.yz;
   float cov = clamp(.5 - d, 0., 1.);

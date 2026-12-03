@@ -5674,11 +5674,14 @@ impl Window {
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
     ///
+    /// The shadows take the element's `corner_shape` (patch 0155).
+    ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_drop_shadows(
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
+        corner_shape: CornerShape,
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
@@ -5707,7 +5710,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
-                corner_shape: CornerShape::Circular,
+                corner_shape,
                 pad: 0,
             });
         }
@@ -5716,10 +5719,12 @@ impl Window {
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
+    /// The shadows take the element's `corner_shape` (patch 0155).
     pub fn paint_inset_shadows(
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
+        corner_shape: CornerShape,
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
@@ -5753,7 +5758,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
-                corner_shape: CornerShape::Circular,
+                corner_shape,
                 pad: 0,
             });
         }
@@ -12129,6 +12134,7 @@ mod tests {
                     window.paint_drop_shadows(
                         bounds,
                         Default::default(),
+                        crate::CornerShape::Circular,
                         std::slice::from_ref(&shadow),
                     );
                     assert_eq!(
@@ -12145,11 +12151,21 @@ mod tests {
             let shape_bounds =
                 (bounds + collapsed_shadow.offset).dilate(collapsed_shadow.spread_radius);
             let count = window.next_frame.scene.len();
-            window.paint_drop_shadows(bounds, Default::default(), &[collapsed_shadow]);
+            window.paint_drop_shadows(
+                bounds,
+                Default::default(),
+                crate::CornerShape::Circular,
+                &[collapsed_shadow],
+            );
             assert_eq!(window.next_frame.scene.len(), count);
             assert!(window.cover_bounds(shape_bounds).is_empty());
 
-            window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
+            window.paint_drop_shadows(
+                bounds,
+                Default::default(),
+                crate::CornerShape::Circular,
+                &[shadow],
+            );
             assert_eq!(window.next_frame.scene.len(), count + 1);
         });
     }
@@ -12167,7 +12183,12 @@ mod tests {
                         .spread_radius(spread_radius)
                         .inset();
                     window.next_frame.scene.clear();
-                    window.paint_inset_shadows(bounds, Default::default(), &[shadow]);
+                    window.paint_inset_shadows(
+                        bounds,
+                        Default::default(),
+                        crate::CornerShape::Circular,
+                        &[shadow],
+                    );
                     let shadows = &window.next_frame.scene.shadows;
                     assert_eq!(shadows.len(), 1);
                     let hole = shadows[0].shape_bounds;

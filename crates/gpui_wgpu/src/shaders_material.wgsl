@@ -73,7 +73,8 @@ struct BackdropVarying {
     @location(4) @interpolate(flat) show: vec4<f32>,
     @location(5) @interpolate(flat) finish: vec4<f32>,
     @location(6) @interpolate(flat) tint: vec4<f32>,
-    @location(7) @interpolate(flat) tier: u32,
+    // The tier in the low half, the corner shape in the high half, as `Backdrop` holds them.
+    @location(7) @interpolate(flat) tier_shape: u32,
 }
 
 fn row(r: MaterialRow) -> vec4<f32> {
@@ -129,17 +130,21 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
     out.show = row(backdrop.show);
     out.finish = row(backdrop.finish);
     out.tint = hsla_to_rgba(backdrop.tint);
-    out.tier = backdrop.tier_shape & 0xffffu;
+    out.tier_shape = backdrop.tier_shape;
     return out;
 }
 
-// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra.
-fn sdg_box(p: vec2<f32>, b: vec2<f32>, radius: f32) -> vec3<f32> {
-    let r = min(radius, min(b.x, b.y));
+// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra. A continuous corner
+// (patch 0155, `corner_sdf` in shaders.wgsl) faces along its superellipse's gradient, q^3.
+fn sdg_box(p: vec2<f32>, b: vec2<f32>, radius: f32, corner_shape: u32) -> vec3<f32> {
+    let r = min(corner_extent(radius, corner_shape, b), min(b.x, b.y));
     let w = abs(p) - (b - r);
     let s = select(vec2<f32>(1.0), vec2<f32>(-1.0), p < vec2<f32>(0.0));
     let g = max(w.x, w.y);
     let q = max(w, vec2<f32>(0.0));
+    if (g > 0.0 && corner_shape == CORNER_SHAPE_CONTINUOUS && r > 0.0) {
+        return vec3<f32>(quarter_superellipse_sdf(q, vec2<f32>(r)), s * normalize(q * q * q));
+    }
     let l = length(q);
     if (g > 0.0) {
         return vec3<f32>(l - r, s * q / l);
@@ -203,7 +208,7 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let p = input.position.xy;
     let local = p - input.rect.xy;
     let radius = pick_corner_radius(local, Corners(input.radii.x, input.radii.y, input.radii.z, input.radii.w));
-    let dg = sdg_box(local, input.rect.zw, radius);
+    let dg = sdg_box(local, input.rect.zw, radius, input.tier_shape >> 16u);
     let d = dg.x;
     let g = dg.yz;
     let cov = clamp(0.5 - d, 0.0, 1.0);
@@ -234,7 +239,7 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     var offset_b = vec2<f32>(0.0);
     var dim = 0.0;
     var add = vec3<f32>(0.0);
-    if (input.tier == MATERIAL_TIER_FULL) {
+    if ((input.tier_shape & 0xffffu) == MATERIAL_TIER_FULL) {
         // Height profile across the bezel, flat beyond it. A circular arc meets the flat top abruptly and bends
         // light across its whole width. A squircle, y = (1 - (1 - x)^4)^(1/4), stays nearly flat for most of the
         // bezel and turns only at the very edge, so the lensing reads as a thin line.

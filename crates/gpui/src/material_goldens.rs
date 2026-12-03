@@ -3,8 +3,8 @@
 //! `goldens/material/<row>.png`, see docs/material-goldens.md).
 
 use crate::{
-    BackdropMaterial, Bounds, ContentMask, Corners, DevicePixels, Hsla, MaterialTier,
-    PaintBackdrop, Quad, ScaledPixels, Scene, Size, hsla, point, size,
+    BackdropMaterial, Bounds, ContentMask, CornerShape, Corners, DevicePixels, Edges, Hsla,
+    MaterialTier, PaintBackdrop, Quad, ScaledPixels, Scene, Shadow, Size, hsla, point, size,
 };
 use image::RgbaImage;
 use std::path::Path;
@@ -98,12 +98,72 @@ pub fn golden_scene(under: &[Quad], backdrop: PaintBackdrop, over: &[Quad]) -> S
     scene
 }
 
+/// A continuous-cornered quad (patch 0155) with `border` widths (top, right, bottom, left).
+fn continuous_quad(
+    bounds: Bounds<ScaledPixels>,
+    color: Hsla,
+    radius: f32,
+    border: [f32; 4],
+) -> Quad {
+    let [top, right, bottom, left] = border.map(ScaledPixels);
+    Quad {
+        corner_shape: CornerShape::Continuous,
+        border_color: hsla(0.62, 0.7, 0.25, 1.),
+        border_widths: Edges {
+            top,
+            right,
+            bottom,
+            left,
+        },
+        ..quad(bounds, color, radius)
+    }
+}
+
+/// A continuous-cornered shadow of `shape` (patch 0155): a drop shadow, or with `inset` one inside `shape` grown by
+/// 6 pixels.
+fn continuous_shadow(shape: Bounds<ScaledPixels>, radius: f32, blur: f32, inset: bool) -> Shadow {
+    let element = shape.dilate(ScaledPixels(6.));
+    Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(blur),
+        bounds: match inset {
+            true => element,
+            false => shape.dilate(ScaledPixels(blur * 3.)),
+        },
+        corner_radii: Corners::all(ScaledPixels(radius + 6.)),
+        content_mask: ContentMask {
+            bounds: bounds(0., 0., 160., 120.),
+        },
+        color: hsla(0.62, 0.6, 0.1, 0.7),
+        shape_bounds: shape,
+        shape_corner_radii: Corners::all(ScaledPixels(radius)),
+        inset: inset.into(),
+        corner_shape: CornerShape::Continuous,
+        pad: 0,
+    }
+}
+
+/// The scene of a corner row: the picture, then `shadows`, then `quads`.
+fn corner_scene(shadows: &[Shadow], quads: &[Quad]) -> Scene {
+    let mut scene = Scene::default();
+    paint_backdrop(&mut scene);
+    for shadow in shadows {
+        scene.insert_primitive(*shadow);
+    }
+    for quad in quads {
+        scene.insert_primitive(*quad);
+    }
+    scene.finish();
+    scene
+}
+
 /// The opaque quad the "opaque above" row paints over the pane.
 pub fn golden_quad_above() -> Quad {
     quad(bounds(66., 40., 28., 20.), hsla(0.33, 0.9, 0.4, 1.), 0.)
 }
 
-/// The golden rows: (name, scene). Add a row per material feature; its golden is written the first time it runs.
+/// The golden rows: (name, scene). Add a row per material or corner shape feature; its golden is written the first
+/// time it runs.
 pub fn golden_rows() -> Vec<(&'static str, Scene)> {
     use MaterialTier::{Blur, Full};
     let tint_dark = hsla(0.62, 0.5, 0.12, 1.);
@@ -173,6 +233,55 @@ pub fn golden_rows() -> Vec<(&'static str, Scene)> {
             &[],
             golden_backdrop(BackdropMaterial::glass(), Full),
             &[golden_quad_above()],
+        ),
+    ));
+    // Continuous corners (patch 0155): a glass pane; fills with an even and an uneven border; blurred, sharp and
+    // inset shadows.
+    scenes.push((
+        "continuous-glass",
+        golden_scene(
+            &[],
+            PaintBackdrop {
+                corner_shape: CornerShape::Continuous,
+                ..golden_backdrop(BackdropMaterial::glass(), Full)
+            },
+            &[],
+        ),
+    ));
+    scenes.push((
+        "continuous-quad",
+        corner_scene(
+            &[],
+            &[
+                continuous_quad(
+                    bounds(10., 20., 64., 80.),
+                    hsla(0.12, 0.8, 0.8, 0.9),
+                    14.,
+                    [3.; 4],
+                ),
+                continuous_quad(
+                    bounds(86., 20., 64., 80.),
+                    hsla(0.45, 0.6, 0.8, 0.9),
+                    20.,
+                    [1., 6., 2., 4.],
+                ),
+            ],
+        ),
+    ));
+    scenes.push((
+        "continuous-shadow",
+        corner_scene(
+            &[
+                continuous_shadow(bounds(14., 24., 56., 72.), 12., 6., false),
+                continuous_shadow(bounds(92., 18., 50., 34.), 10., 0., false),
+                continuous_shadow(bounds(98., 76., 44., 30.), 8., 3., true),
+            ],
+            &[continuous_quad(
+                bounds(14., 24., 56., 72.),
+                hsla(0., 0., 1., 1.),
+                12.,
+                [0.; 4],
+            )],
         ),
     ));
     scenes
@@ -302,9 +411,12 @@ mod tests {
     }
 
     #[test]
-    fn every_golden_row_holds_one_backdrop() {
+    fn every_material_row_holds_one_backdrop() {
+        // The corner rows draw quads and shadows only; every other row is one pane.
+        let corner_rows = ["continuous-quad", "continuous-shadow"];
         for (name, scene) in golden_rows() {
-            assert_eq!(scene.backdrops.len(), 1, "{name}");
+            let expected = usize::from(!corner_rows.contains(&name));
+            assert_eq!(scene.backdrops.len(), expected, "{name}");
         }
     }
 }
