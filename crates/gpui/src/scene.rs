@@ -69,6 +69,8 @@ pub struct Scene {
     /// true, so a view that hides and shows again rebuilds nothing.
     pub native_views_attached: bool,
     animations: Vec<SpriteAnimation>,
+    /// Closures painted again before each present (`Window::paint_animation`), in paint order.
+    pub(crate) paint_animations: Vec<crate::window::PaintAnimation>,
     /// Where primitives inserted now are moved to (`Window::with_paint_transform`).
     pub(crate) paint_transform: Option<DevicePaintTransform>,
 }
@@ -90,6 +92,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.paint_animations.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -120,6 +123,7 @@ impl Scene {
                     .min_frame_interval()
                     .unwrap_or_default()
             })
+            .chain(self.paint_animations.iter().map(|_| Duration::ZERO))
             .min()
     }
 

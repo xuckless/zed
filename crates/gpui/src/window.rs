@@ -78,6 +78,7 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod bounds_history;
 mod native_view;
+mod paint_animation;
 mod paint_transform;
 mod prompts;
 
@@ -85,6 +86,7 @@ pub use a11y::{A11ySubtreeBuilder, PASSWORD_MASKING_CHARACTER};
 pub use a11y::announce::{Assertiveness, LIVE_MESSAGE_DURATION};
 use native_view::NativeViewState;
 pub use native_view::{InvalidGraft, NativeView, NativeViewA11yNode, NativeViewId};
+pub(crate) use paint_animation::PaintAnimation;
 pub(crate) use paint_transform::DevicePaintTransform;
 pub use paint_transform::PaintTransform;
 mod native_view_input;
@@ -1124,6 +1126,7 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
+    paint_animations_index: usize,
 }
 
 impl Frame {
@@ -2450,6 +2453,7 @@ impl Window {
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
+                            window.repaint_animations(cx);
                             window.advance_scene_animations(cx);
                             window.present();
                         })
@@ -5143,6 +5147,7 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
+            paint_animations_index: self.next_frame.scene.paint_animations.len(),
         }
     }
 
@@ -5186,9 +5191,15 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        let replayed_at = self.next_frame.scene.len();
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
+        );
+        self.reuse_paint_animations(
+            range.start.paint_animations_index..range.end.paint_animations_index,
+            range.start.scene_index,
+            replayed_at,
         );
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
