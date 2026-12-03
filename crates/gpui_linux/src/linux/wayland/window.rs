@@ -589,6 +589,7 @@ impl WaylandWindowState {
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+                dynamic_range: options.dynamic_range,
             };
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
@@ -2300,6 +2301,13 @@ impl PlatformWindow for WaylandWindow {
 
     fn gpu_frame_time(&self) -> Option<std::time::Duration> {
         self.borrow().renderer.as_ref()?.gpu_frame_time()
+    }
+
+    fn hdr_headroom(&self) -> f32 {
+        self.borrow()
+            .renderer
+            .as_ref()
+            .map_or(1.0, |renderer| renderer.hdr_headroom())
     }
 
     fn play_system_bell(&self) {

@@ -672,19 +672,9 @@ impl WgpuContext {
         let (device, queue, dual_source_blending, color_atlas_texture_format) =
             Self::create_device(adapter).await?;
         // Test with the configuration the renderer will use, so that it doesn't need to
-        // configure the surface a second time.
-        let (surface_config, _, _) =
-            WgpuRenderer::surface_configuration(surface, adapter, &device, config)?;
-        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-
-        surface.configure(&device, &surface_config);
-
-        let out_of_memory_error = out_of_memory_scope.pop().await;
-        let error = error_scope.pop().await.or(out_of_memory_error);
-        if let Some(e) = error {
-            anyhow::bail!("surface configuration failed: {e}");
-        }
+        // configure the surface a second time. A float surface that fails falls back to a
+        // standard one on this adapter rather than rejecting it (patch 0161).
+        WgpuRenderer::configure_surface(surface, adapter, &device, config).await?;
 
         Ok((
             device,

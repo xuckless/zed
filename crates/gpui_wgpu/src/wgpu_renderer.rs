@@ -19,6 +19,8 @@ use std::sync::Arc;
 mod backdrop;
 mod custom_material;
 mod gpu_timer;
+mod hdr_output;
+use hdr_output::SurfaceOutput;
 mod native_view_hole;
 pub use native_view_hole::{NativeViewSupport, NativeViewsUnsupported};
 
@@ -129,6 +131,8 @@ pub struct WgpuSurfaceConfig {
     /// Mobile platforms may prefer `Mailbox` (triple-buffering) to avoid
     /// blocking in `get_current_texture()` during lifecycle transitions.
     pub preferred_present_mode: Option<wgpu::PresentMode>,
+    /// Standard, or high: a float surface where the adapter and surface offer one (patch 0161, docs/hdr.md).
+    pub dynamic_range: gpui::DynamicRange,
 }
 
 struct WgpuPipelines {
@@ -194,6 +198,9 @@ struct RenderTarget<'a> {
     texture: &'a wgpu::Texture,
     view: &'a wgpu::TextureView,
     copyable: bool,
+    /// The linear surface the frame is decoded onto at the end, when it is drawn off screen for one
+    /// ([`SurfaceOutput::ExtendedLinear`]).
+    decode_to: Option<&'a wgpu::TextureView>,
 }
 
 struct WgpuBindGroupLayouts {
@@ -250,6 +257,10 @@ struct WgpuRendererCore {
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
+    /// Asked for the display's HDR headroom (patch 0161).
+    adapter: wgpu::Adapter,
+    /// The decode pass of a linear HDR surface (patch 0161).
+    hdr: hdr_output::LinearOutput,
     depth_texture: Option<DepthTexture>,
     /// How far each native view's hole is cut inside the view's bounds, so the platform's
     /// rounding of the view to whole logical pixels can't show a seam. See
@@ -297,6 +308,11 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
+    /// The range the window asked for, kept for a device recovery (unused on WASM, which has none), and the output
+    /// its surface gave.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    dynamic_range: gpui::DynamicRange,
+    output: SurfaceOutput,
     atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -429,7 +445,7 @@ impl WgpuRenderer {
     }
 
     /// Returns the surface configuration for `config`, along with the transparent and
-    /// opaque alpha modes that the surface supports.
+    /// opaque alpha modes that the surface supports and the output its dynamic range gets.
     pub(crate) fn surface_configuration(
         surface: &wgpu::Surface<'_>,
         adapter: &wgpu::Adapter,
@@ -439,6 +455,7 @@ impl WgpuRenderer {
         wgpu::SurfaceConfiguration,
         wgpu::CompositeAlphaMode,
         wgpu::CompositeAlphaMode,
+        SurfaceOutput,
     )> {
         let surface_caps = surface.get_capabilities(adapter);
         let preferred_formats = [
@@ -510,13 +527,19 @@ impl WgpuRenderer {
             );
         }
 
+        let output = SurfaceOutput::choose(
+            config.dynamic_range,
+            adapter.get_info().backend,
+            surface_caps.color_spaces(hdr_output::FLOAT_FORMAT),
+        );
+
         let surface_config = wgpu::SurfaceConfiguration {
             // Backdrop materials copy from the frame where the surface allows it, and draw frames off screen
             // where it doesn't (patch 0151).
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
-            format: surface_format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            format: output.format(surface_format),
+            color_space: output.color_space(),
             width: clamped_width.max(1),
             height: clamped_height.max(1),
             present_mode: config
@@ -528,7 +551,53 @@ impl WgpuRenderer {
             view_formats: vec![],
         };
 
-        Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
+        Ok((
+            surface_config,
+            transparent_alpha_mode,
+            opaque_alpha_mode,
+            output,
+        ))
+    }
+
+    /// Configures `surface` for `config` inside error scopes and returns what [`Self::surface_configuration`]
+    /// chose. A float surface the driver refuses (its capabilities list one it can't configure, as on some hybrid
+    /// GPUs) falls back to the `Standard` configuration on the same device, so a high range window keeps its adapter.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn configure_surface(
+        surface: &wgpu::Surface<'_>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        config: &WgpuSurfaceConfig,
+    ) -> anyhow::Result<(
+        wgpu::SurfaceConfiguration,
+        wgpu::CompositeAlphaMode,
+        wgpu::CompositeAlphaMode,
+        SurfaceOutput,
+    )> {
+        let standard = WgpuSurfaceConfig {
+            dynamic_range: gpui::DynamicRange::Standard,
+            ..*config
+        };
+        for config in [config, &standard] {
+            let chosen = Self::surface_configuration(surface, adapter, device, config)?;
+            let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            surface.configure(device, &chosen.0);
+            let out_of_memory_error = out_of_memory_scope.pop().await;
+            match (error_scope.pop().await.or(out_of_memory_error), chosen.3) {
+                (None, _) => return Ok(chosen),
+                (Some(e), SurfaceOutput::Standard) => {
+                    anyhow::bail!("surface configuration failed: {e}")
+                }
+                (
+                    Some(e),
+                    output @ (SurfaceOutput::ExtendedSrgb | SurfaceOutput::ExtendedLinear),
+                ) => {
+                    log::warn!("a {output:?} surface failed to configure, drawing Standard: {e}")
+                }
+            }
+        }
+        anyhow::bail!("surface configuration failed")
     }
 
     fn new_internal(
@@ -540,13 +609,31 @@ impl WgpuRenderer {
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
-        let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
-            Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
-        // Adapter selection configures the surface with this same configuration when it
-        // creates the context, so only configure it here when that did not happen.
-        if !surface_configured {
-            surface.configure(&context.device, &surface_config);
-        }
+        // Adapter selection configures the surface with this same configuration when it creates the context, so a
+        // standard surface is only configured here when that did not happen. A float one is configured again
+        // here, since selection may have fallen back from it (patch 0161).
+        #[cfg(not(target_family = "wasm"))]
+        let (surface_config, transparent_alpha_mode, opaque_alpha_mode, output) =
+            match (surface_configured, config.dynamic_range) {
+                (true, gpui::DynamicRange::Standard) => Self::surface_configuration(
+                    &surface,
+                    &context.adapter,
+                    &context.device,
+                    &config,
+                )?,
+                (false, _) | (true, gpui::DynamicRange::High) => gpui::block_on(
+                    Self::configure_surface(&surface, &context.adapter, &context.device, &config),
+                )?,
+            };
+        #[cfg(target_family = "wasm")]
+        let (surface_config, transparent_alpha_mode, opaque_alpha_mode, output) = {
+            let chosen =
+                Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
+            if !surface_configured {
+                surface.configure(&context.device, &chosen.0);
+            }
+            chosen
+        };
 
         let surface_format = surface_config.format;
         let alpha_mode = surface_config.alpha_mode;
@@ -558,6 +645,8 @@ impl WgpuRenderer {
             compositor_gpu,
             state: RendererState::Ready { surface, core },
             surface_config,
+            dynamic_range: config.dynamic_range,
+            output,
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
@@ -1183,6 +1272,28 @@ impl WgpuRenderer {
         self.core()?.gpu_timer.as_ref()?.take()
     }
 
+    /// How many times SDR white the window shows now ([`gpui::PlatformWindow::hdr_headroom`]): 1 on a standard
+    /// surface, else what wgpu reads from the display (Apple's EDR headroom, Windows' nits, the web's
+    /// `(dynamic-range: high)`). Vulkan on Linux and Android reports nothing, so 1 there; a platform with its own
+    /// source (Android's `Display.getHdrSdrRatio`) asks [`WgpuRenderer::is_high_dynamic_range`] and reads it itself.
+    /// Asks the display on every call, so it follows the window between screens.
+    pub fn hdr_headroom(&self) -> f32 {
+        match &self.state {
+            RendererState::Ready { surface, core } => self
+                .output
+                .headroom(&surface.display_hdr_info(&core.adapter)),
+            RendererState::Unconfigured { .. } | RendererState::Released => 1.0,
+        }
+    }
+
+    /// Whether the window draws to a float surface, so a fill's brightness above 1 shows.
+    pub fn is_high_dynamic_range(&self) -> bool {
+        match self.output {
+            SurfaceOutput::Standard => false,
+            SurfaceOutput::ExtendedSrgb | SurfaceOutput::ExtendedLinear => true,
+        }
+    }
+
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1288,8 +1399,11 @@ impl WgpuRenderer {
                 .surface_config
                 .usage
                 .contains(wgpu::TextureUsages::COPY_SRC),
+            decode_to: None,
         };
-        if let Err(error) = core.render_frame(scene, target, size, wgpu::Color::TRANSPARENT) {
+        if let Err(error) =
+            core.render_output(scene, self.output, target, size, wgpu::Color::TRANSPARENT)
+        {
             log::error!("{error:#}");
             return false;
         }
@@ -1429,6 +1543,8 @@ impl WgpuRendererCore {
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
+            adapter: context.adapter.clone(),
+            hdr: hdr_output::LinearOutput::default(),
             depth_texture: None,
             native_view_hole_inset: ScaledPixels(0.),
             backdrops: backdrop::BackdropRenderer::default(),
@@ -1474,6 +1590,37 @@ impl WgpuRendererCore {
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
         &mut self.resources
+    }
+
+    /// Draws `scene` onto `surface` for `output`: straight onto it, or, for a linear surface, into the encoded
+    /// off-screen frame, decoded onto it at the end of the frame.
+    fn render_output(
+        &mut self,
+        scene: &Scene,
+        output: SurfaceOutput,
+        surface: RenderTarget<'_>,
+        size: Size<DevicePixels>,
+        clear_color: wgpu::Color,
+    ) -> Result<wgpu::SubmissionIndex> {
+        match output {
+            SurfaceOutput::Standard | SurfaceOutput::ExtendedSrgb => {
+                self.render_frame(scene, surface, size, clear_color)
+            }
+            SurfaceOutput::ExtendedLinear => {
+                let (texture, view) = self.hdr.frame(
+                    &self.resources.device,
+                    (surface.texture.width(), surface.texture.height()),
+                    self.resources.pipelines.premultiplied_alpha,
+                );
+                let target = RenderTarget {
+                    texture: &texture,
+                    view: &view,
+                    copyable: true,
+                    decode_to: Some(surface.view),
+                };
+                self.render_frame(scene, target, size, clear_color)
+            }
+        }
     }
 
     fn render_frame(
@@ -1799,6 +1946,9 @@ impl WgpuRendererCore {
             }
         }
         self.backdrops.blit(&mut encoder, target.view);
+        if let Some(surface) = target.decode_to {
+            self.hdr.decode(&mut encoder, surface);
+        }
         if let Some(timer) = &mut self.gpu_timer {
             timer.end(&mut encoder);
         }
@@ -2465,6 +2615,7 @@ impl WgpuRenderer {
             },
             transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
             preferred_present_mode: Some(self.surface_config.present_mode),
+            dynamic_range: self.dynamic_range,
         };
 
         let surface = if needs_new_context {
@@ -2554,6 +2705,8 @@ pub struct WgpuHeadlessRenderer {
     /// Whether backdrops copy from the render target, as from a copyable surface. Tests clear it to draw the
     /// frames off screen, as on a surface that can't be copied.
     copyable: bool,
+    /// The surface the render target stands in for (patch 0161): an 8-bit one, or a float one.
+    output: SurfaceOutput,
 }
 
 #[cfg(all(
@@ -2562,7 +2715,21 @@ pub struct WgpuHeadlessRenderer {
 ))]
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
-        let (context, target_format) = WgpuContext::new_headless()?;
+        Self::new_with_range(gpui::DynamicRange::Standard)
+    }
+
+    /// A renderer whose target stands in for a window of `dynamic_range`: `High` draws to `Rgba16Float` in extended
+    /// sRGB, the surface most backends give (Metal's `new_headless_with_range` has the same shape).
+    pub fn new_with_range(dynamic_range: gpui::DynamicRange) -> anyhow::Result<Self> {
+        Self::for_output(match dynamic_range {
+            gpui::DynamicRange::Standard => SurfaceOutput::Standard,
+            gpui::DynamicRange::High => SurfaceOutput::ExtendedSrgb,
+        })
+    }
+
+    /// A renderer whose target stands in for a surface of `output`.
+    fn for_output(output: SurfaceOutput) -> anyhow::Result<Self> {
+        let (context, standard_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -2570,7 +2737,7 @@ impl WgpuHeadlessRenderer {
         let core = WgpuRendererCore::new(
             &context,
             atlas,
-            target_format,
+            output.format(standard_format),
             wgpu::CompositeAlphaMode::Opaque,
         );
 
@@ -2580,6 +2747,7 @@ impl WgpuHeadlessRenderer {
             render_target: None,
             observed_error_generation,
             copyable: true,
+            output,
         })
     }
 
@@ -2657,23 +2825,73 @@ impl WgpuHeadlessRenderer {
             texture: &render_target.texture,
             view: &render_target.view,
             copyable: self.copyable,
+            decode_to: None,
         };
         self.core
-            .render_frame(scene, target, size, wgpu::Color::BLACK)?;
+            .render_output(scene, self.output, target, size, wgpu::Color::BLACK)?;
         Ok(())
     }
 
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
     fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+        let (width, height, mut pixels) = self.read_target()?;
+        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+    }
+
+    /// Renders `scene` and reads its pixels back as RGBA floats, row by row: an 8-bit target's over 255, a float
+    /// one's as drawn, past 1 included (patch 0161; Metal's `render_scene_to_rgba_f32` has the same shape).
+    pub fn render_scene_to_rgba_f32(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<Vec<[f32; 4]>> {
+        self.render(scene, size)?;
+        let format = self.core.target_format;
+        let (_, _, bytes) = self.read_target()?;
+        let texel_unorm = |texel: [u8; 4]| texel.map(|channel| f32::from(channel) / 255.0);
+        let pixels = match format {
+            hdr_output::FLOAT_FORMAT => bytes
+                .chunks_exact(8)
+                .map(|texel| {
+                    let channel = |i: usize| f16_to_f32(u16::from_le_bytes([texel[i], texel[i + 1]]));
+                    [channel(0), channel(2), channel(4), channel(6)]
+                })
+                .collect(),
+            wgpu::TextureFormat::Bgra8Unorm => bytes
+                .chunks_exact(4)
+                .map(|texel| texel_unorm([texel[2], texel[1], texel[0], texel[3]]))
+                .collect(),
+            _ => bytes
+                .chunks_exact(4)
+                .map(|texel| texel_unorm([texel[0], texel[1], texel[2], texel[3]]))
+                .collect(),
+        };
+        Ok(pixels)
+    }
+
+    /// The render target's bytes, rows unpadded: (width, height, bytes).
+    fn read_target(&mut self) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         let target = self
             .render_target
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
         let width = target.texture.width();
         let height = target.texture.height();
+        let texel_size = self
+            .core
+            .target_format
+            .block_copy_size(None)
+            .ok_or_else(|| anyhow::anyhow!("Headless render target has no copyable texel size"))?;
         let bytes_per_row = width
-            .checked_mul(4)
+            .checked_mul(texel_size)
             .ok_or_else(|| anyhow::anyhow!("Headless render target row size overflowed"))?;
         let padded_bytes_per_row = bytes_per_row
             .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -2763,15 +2981,25 @@ impl WgpuHeadlessRenderer {
         }
         drop(mapped_data);
         readback_buffer.unmap();
+        Ok((width, height, pixels))
+    }
+}
 
-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-        }
-
-        image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+/// An IEEE half (a `Rgba16Float` channel) as an f32: sign, 5-bit exponent, 10-bit mantissa; subnormals, infinities
+/// and NaN included.
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(test, feature = "bench-support", feature = "test-support")
+))]
+fn f16_to_f32(half: u16) -> f32 {
+    let sign = if half & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let exponent = i32::from((half >> 10) & 0x1f);
+    let mantissa = f32::from(half & 0x3ff);
+    sign * match exponent {
+        0 => mantissa * 2f32.powi(-24),
+        0x1f if mantissa == 0.0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
     }
 }
 
@@ -2908,6 +3136,7 @@ mod tests {
 
     mod backdrop;
     mod custom_material;
+    mod hdr_output;
     mod native_view_hole;
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
@@ -3218,7 +3447,8 @@ mod tests {
                 19.0_f32.to_bits(),
                 20.0_f32.to_bits(),
                 21.0_f32.to_bits(),
-                0,
+                // The fill's brightness (patch 0160), SDR by default, in the old padding word.
+                1.0_f32.to_bits(),
                 22.0_f32.to_bits(),
                 23.0_f32.to_bits(),
                 24.0_f32.to_bits(),

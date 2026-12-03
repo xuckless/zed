@@ -442,6 +442,22 @@ struct PreparedBackground {
     tag: u32,
 }
 
+// The fill's brightness scales linear light exactly (patch 0161). Whatever the names here say, these colours reach
+// the surface as they are, encoded, and an extended sRGB surface (or the scRGB decode pass) decodes them with the
+// sRGB curve, mirrored below 0 and continued above 1: so they are decoded with it, scaled and encoded again.
+// Brightness 1 leaves them untouched, so SDR output is bit for bit as before.
+fn brighten(encoded: vec3<f32>, brightness: f32) -> vec3<f32> {
+    if (brightness == 1.0) {
+        return encoded;
+    }
+    let magnitude = abs(encoded);
+    let decoded = select(pow((magnitude + 0.055) / 1.055, vec3<f32>(2.4)), magnitude / 12.92, magnitude < vec3<f32>(0.04045));
+    let light = sign(encoded) * decoded * brightness;
+    let lit = abs(light);
+    let encoded_light = select(1.055 * pow(lit, vec3<f32>(1.0 / 2.4)) - 0.055, lit * 12.92, lit < vec3<f32>(0.0031308));
+    return sign(light) * encoded_light;
+}
+
 fn prepare_background(background: Background) -> PreparedBackground {
     var result: PreparedBackground;
     result.tag = background.tag;
@@ -452,9 +468,8 @@ fn prepare_background(background: Background) -> PreparedBackground {
         // interpolation space once avoids converting at every stop evaluation.
         result.color0 = hsla_to_rgba(background.colors[0].color);
         result.color1 = hsla_to_rgba(background.colors[1].color);
-        // The fill's brightness scales linear light (1 at SDR, an exact no-op).
-        result.color0 = vec4<f32>(result.color0.rgb * background.brightness, result.color0.a);
-        result.color1 = vec4<f32>(result.color1.rgb * background.brightness, result.color1.a);
+        result.color0 = vec4<f32>(brighten(result.color0.rgb, background.brightness), result.color0.a);
+        result.color1 = vec4<f32>(brighten(result.color1.rgb, background.brightness), result.color1.a);
         if (background.color_space == 0u) {
             result.color0 = linear_to_srgba(result.color0);
             result.color1 = linear_to_srgba(result.color1);
@@ -464,7 +479,7 @@ fn prepare_background(background: Background) -> PreparedBackground {
         }
     } else {
         let solid = hsla_to_rgba(background.solid);
-        result.color0 = vec4<f32>(solid.rgb * background.brightness, solid.a);
+        result.color0 = vec4<f32>(brighten(solid.rgb, background.brightness), solid.a);
     }
 
     return result;

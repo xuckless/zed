@@ -183,6 +183,7 @@ impl WebWindow {
             },
             transparent: false,
             preferred_present_mode: None,
+            dynamic_range: params.dynamic_range,
         };
         let renderer = WgpuRenderer::new_from_surface(context, surface, renderer_config)?;
 
@@ -1233,6 +1234,12 @@ impl PlatformWindow for WebWindow {
 
     fn gpu_frame_time(&self) -> Option<std::time::Duration> {
         self.inner.state.borrow().renderer.gpu_frame_time()
+    }
+
+    // wgpu asks `matchMedia('(dynamic-range: high)')`; the browser gives no number, so a high range canvas gets a
+    // conservative headroom (gpui_wgpu's `COARSE_HDR_HEADROOM`, patch 0161).
+    fn hdr_headroom(&self) -> f32 {
+        self.inner.state.borrow().renderer.hdr_headroom()
     }
 
     /// Puts the IME mirror on the caret, so a desktop IME's candidate window

@@ -767,6 +767,7 @@ impl X11WindowState {
                     // too
                     transparent: false,
                     preferred_present_mode: None,
+                    dynamic_range: params.dynamic_range,
                 };
                 WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
             };
@@ -2022,6 +2023,15 @@ impl PlatformWindow for X11Window {
 
     fn gpu_frame_time(&self) -> Option<std::time::Duration> {
         self.0.state.borrow().renderer.as_ref()?.gpu_frame_time()
+    }
+
+    fn hdr_headroom(&self) -> f32 {
+        self.0
+            .state
+            .borrow()
+            .renderer
+            .as_ref()
+            .map_or(1.0, |renderer| renderer.hdr_headroom())
     }
 
     fn play_system_bell(&self) {
