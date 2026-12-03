@@ -64,6 +64,7 @@ mod shader_compilation {
             "monochrome_sprite",
             "subpixel_sprite",
             "polychrome_sprite",
+            "native_view",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
