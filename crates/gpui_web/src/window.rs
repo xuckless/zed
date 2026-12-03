@@ -113,6 +113,7 @@ pub struct WebWindow {
     _safe_area_observer: Option<web_sys::ResizeObserver>,
     _safe_area_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
     _event_listeners: WebEventListeners,
+    a11y_host: Option<Box<dyn crate::A11yHost>>,
 }
 
 impl WebWindow {
@@ -162,6 +163,7 @@ impl WebWindow {
         browser_window: web_sys::Window,
         lifecycle: Rc<Cell<WebWindowLifecycle>>,
         active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
+        a11y_host: Option<crate::A11yHostFactory>,
     ) -> anyhow::Result<Self> {
         let document = browser_window
             .document()
@@ -283,6 +285,14 @@ impl WebWindow {
                 }
             };
 
+        let a11y_host = a11y_host.map(|factory| {
+            factory(crate::A11yHostWindow {
+                canvas: inner.canvas.clone(),
+                key_target: inner.ime_mirror.event_target().clone(),
+                os: inner.os,
+            })
+        });
+
         Ok(Self {
             inner,
             display,
@@ -294,6 +304,7 @@ impl WebWindow {
             _event_listeners: event_listeners,
             _safe_area_observer: safe_area_observer,
             _safe_area_observer_closure: safe_area_observer_closure,
+            a11y_host,
         })
     }
 
@@ -1166,6 +1177,24 @@ impl PlatformWindow for WebWindow {
             .borrow()
             .renderer
             .supports_dual_source_blending()
+    }
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        if let Some(host) = &self.a11y_host {
+            host.init(callbacks);
+        }
+    }
+
+    fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
+        if let Some(host) = &self.a11y_host {
+            host.tree_update(tree_update);
+        }
+    }
+
+    fn a11y_update_window_bounds(&self) {
+        if let Some(host) = &self.a11y_host {
+            host.window_bounds_changed();
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

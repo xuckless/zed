@@ -89,7 +89,6 @@ use native_view_input::Occlusion;
 pub use native_view_input::NativeViewInput;
 
 use self::a11y::A11y;
-#[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
@@ -2076,7 +2075,8 @@ impl Window {
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
 
-        #[cfg(not(target_family = "wasm"))]
+        // The web's adapter is the host gpui_web hands the tree to (parallax-web's semantics DOM), so the tree is
+        // built there too; `try_send` because wasm has no `send_blocking` (the channels are unbounded).
         if !accessibility_force_disabled {
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
             if let Some(title) = &initial_window_title {
@@ -2100,7 +2100,8 @@ impl Window {
                         log::info!("Accessibility activated");
                         active_flag.store(true, SeqCst);
                         activation_sender
-                            .send_blocking(())
+                            .try_send(())
+                            .map_err(|error| anyhow!("{error}"))
                             .with_context(|| {
                                 format!(
                                     "queuing accessibility activation for window {:?}",
@@ -2113,7 +2114,8 @@ impl Window {
                 },
                 action: Box::new(move |request| {
                     action_sender
-                        .send_blocking(request)
+                        .try_send(request)
+                        .map_err(|error| anyhow!("{error}"))
                         .with_context(|| {
                             format!(
                                 "queuing accessibility action for window {:?}",
@@ -2128,7 +2130,8 @@ impl Window {
                         log::info!("Accessibility deactivated");
                         active_flag.store(false, SeqCst);
                         deactivation_sender
-                            .send_blocking(())
+                            .try_send(())
+                            .map_err(|error| anyhow!("{error}"))
                             .with_context(|| {
                                 format!(
                                     "queuing accessibility deactivation for window {:?}",
@@ -8465,7 +8468,6 @@ impl Window {
             .push((action, Box::new(listener)));
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         if self.route_a11y_action_to_native_view(&request, cx) {
             return;

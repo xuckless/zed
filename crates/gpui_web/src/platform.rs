@@ -53,6 +53,8 @@ pub struct WebPlatform {
     _lifecycle_listeners: Vec<EventListenerHandle>,
     /// `change` on each of [`ACCESSIBILITY_DISPLAY_QUERIES`], once the app asks.
     accessibility_display_listeners: RefCell<Vec<EventListenerHandle>>,
+    /// Makes each window's accessibility adapter (`set_a11y_host`); none until the app's platform installs one.
+    a11y_host: RefCell<Option<crate::A11yHostFactory>>,
 }
 
 /// The CSS media queries that carry the OS's settings: (reduce motion, reduce transparency). Browsers without
@@ -248,7 +250,14 @@ impl WebPlatform {
             lifecycle,
             _lifecycle_listeners: lifecycle_listeners,
             accessibility_display_listeners: RefCell::new(Vec::new()),
+            a11y_host: RefCell::new(None),
         }
+    }
+
+    /// Installs the accessibility adapter for windows opened afterwards: gpui_web hands each one GPUI's AccessKit
+    /// tree, its actions and its window ([`crate::A11yHost`]).
+    pub fn set_a11y_host(&self, factory: crate::A11yHostFactory) {
+        *self.a11y_host.borrow_mut() = Some(factory);
     }
 
     /// Returns an HTTP client that runs browser Fetch operations on this platform's main thread.
@@ -481,6 +490,7 @@ impl Platform for WebPlatform {
             self.browser_window.clone(),
             self.window_lifecycle.clone(),
             self.active_window.clone(),
+            self.a11y_host.borrow().clone(),
         );
         match window {
             Ok(window) => {

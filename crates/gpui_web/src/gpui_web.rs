@@ -3,6 +3,8 @@
 //! force either backend with `WebBackendPreference`. Opening a second top-level window, or
 //! reopening one after it closes, returns `WebWindowError`.
 
+#[cfg(target_family = "wasm")]
+mod a11y_host;
 pub mod canvas_fallback;
 
 pub use canvas_fallback::CanvasFontFallback;
@@ -48,6 +50,8 @@ mod webgpu_canvas_probe;
 #[cfg(target_family = "wasm")]
 mod window;
 
+#[cfg(target_family = "wasm")]
+pub use a11y_host::{A11yHost, A11yHostFactory, A11yHostWindow};
 #[cfg(target_family = "wasm")]
 pub use dispatcher::WebDispatcher;
 #[cfg(target_family = "wasm")]
