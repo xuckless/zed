@@ -25,6 +25,8 @@ mod glyph_cache;
 mod http_client;
 #[cfg(target_family = "wasm")]
 mod ime_mirror;
+#[cfg(any(target_family = "wasm", test))]
+mod ime_edit_range;
 #[cfg(target_family = "wasm")]
 mod keyboard;
 #[cfg(target_family = "wasm")]

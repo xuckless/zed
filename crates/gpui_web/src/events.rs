@@ -908,24 +908,17 @@ impl WebWindowInner {
             // The edit's shape relative to the element's pre-edit selection.
             // The element is private to the IME and these syncs, so the
             // stored selection is exact.
-            let (element_selection_start, element_selection_end) =
-                this.ime_mirror.stored_selection();
-            let removed_before_selection =
-                (element_selection_start as usize).saturating_sub(edit.replaced.start);
-            let removed_after_selection = edit
-                .replaced
-                .end
-                .saturating_sub(element_selection_end as usize);
+            let element_selection = this.ime_mirror.stored_selection();
 
             let applied = this.with_input_handler(|handler| {
                 let Some(selection) = handler.selected_text_range(false) else {
                     return false;
                 };
-                let range = selection
-                    .range
-                    .start
-                    .saturating_sub(removed_before_selection)
-                    ..selection.range.end + removed_after_selection;
+                let range = crate::ime_edit_range::edit_range(
+                    edit.replaced.clone(),
+                    element_selection,
+                    selection.range,
+                );
                 handler.replace_text_in_range(Some(range), &edit.inserted);
                 true
             });
