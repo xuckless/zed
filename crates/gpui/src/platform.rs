@@ -1584,6 +1584,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
+    /// How many times brighter than SDR white the window shows now ([`crate::DynamicRange::headroom`] of its
+    /// [`WindowParams::dynamic_range`] and its display). A renderer without a float surface stays at 1.0.
+    fn hdr_headroom(&self) -> f32 {
+        1.0
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
     // Mobile platform methods.
@@ -3037,6 +3043,9 @@ pub struct WindowOptions {
 
     /// Whether to render the window using the Display P3 color space on macOS.
     pub use_display_p3: bool,
+
+    /// Standard (the default) or high dynamic range: see [`crate::DynamicRange`].
+    pub dynamic_range: crate::DynamicRange,
 }
 
 /// The variables that can be configured when creating a new window
@@ -3106,6 +3115,9 @@ pub struct WindowParams {
     #[cfg(target_os = "macos")]
     pub use_display_p3: bool,
 
+    /// Standard or high dynamic range ([`WindowOptions::dynamic_range`]).
+    pub dynamic_range: crate::DynamicRange,
+
     /// The tuning the window's gesture recognizer runs with ([`crate::App::gesture_tuning`]).
     /// A backend that mirrors a recognizer rule, such as the web's tap slop, reads it here.
     pub gesture_tuning: GestureTuning,
@@ -3174,6 +3186,7 @@ impl Default for WindowOptions {
             window_decorations: None,
             tabbing_identifier: None,
             use_display_p3: false,
+            dynamic_range: crate::DynamicRange::Standard,
         }
     }
 }

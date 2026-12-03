@@ -329,5 +329,6 @@ fragment float4 backdrop_material_fragment(
   c = mix(c, tint, milk) * (1. - dim);
   // Stained glass filters light.
   c = c * mix(float3(1.), tint, stain * cov) + add;
-  return float4(c, cov * opacity);
+  // An SDR material: clamped here as an 8-bit target does, so a float (HDR) surface draws the same glass.
+  return float4(saturate(c), cov * opacity);
 }

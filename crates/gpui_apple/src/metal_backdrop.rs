@@ -150,29 +150,36 @@ pub(super) struct Backdrops {
     pub(super) regions: Vec<RegionDraw>,
     /// The reading batch drawn next.
     next: usize,
+    /// The surface's pixel format: a capture is a blit, so the pyramid holds the target's format.
+    format: MTLPixelFormat,
 }
 
 impl Backdrops {
     pub(super) fn new(
         device: &ProtocolObject<dyn MTLDevice>,
         library: &ProtocolObject<dyn MTLLibrary>,
+        format: MTLPixelFormat,
     ) -> Result<Self> {
         Ok(Self {
-            downsample: build_downsample_pipeline(device, library)?,
+            downsample: build_downsample_pipeline(device, library, format)?,
             material: super::build_pipeline_state(
                 device,
                 library,
                 "backdrop_material",
                 "backdrop_material_vertex",
                 "backdrop_material_fragment",
-                MTLPixelFormat::BGRA8Unorm,
+                format,
                 true,
             )?,
             plan: BackdropPlan::default(),
-            // BGRA8Unorm: four bytes a texel.
-            pyramids: PyramidCache::new(PYRAMID_CACHE_BUDGET, 4),
+            // Four bytes a texel (BGRA8Unorm), eight on a float surface (RGBA16Float).
+            pyramids: PyramidCache::new(
+                PYRAMID_CACHE_BUDGET,
+                if format == MTLPixelFormat::RGBA16Float { 8 } else { 4 },
+            ),
             regions: Vec::new(),
             next: 0,
+            format,
         })
     }
 }
@@ -250,7 +257,7 @@ impl MetalRenderer {
                 Acquired::Reuse(entry) => (entry, Action::Reuse),
                 Acquired::Capture(entry) => (entry, Action::Capture),
                 Acquired::Allocate(extent) => {
-                    let pyramid = new_pyramid(&self.device, extent)?;
+                    let pyramid = new_pyramid(&self.device, extent, backdrops.format)?;
                     (
                         backdrops.pyramids.insert(pyramid, extent, region),
                         Action::Capture,
@@ -372,7 +379,7 @@ impl MetalRenderer {
                         scene,
                         *shader,
                         range.start + run.elements.start..range.start + run.elements.end,
-                        MTLPixelFormat::BGRA8Unorm,
+                        self.backdrops.format,
                         [viewport_size.width.0 as f32, viewport_size.height.0 as f32],
                         capture
                             .as_ref()
@@ -411,7 +418,7 @@ impl MetalRenderer {
             .blitCommandEncoder()
             .context("creating backdrop blit encoder")?;
         // SAFETY: rect lies inside the target (the plan clips it) and the pyramid holds its size at level 0 (the
-        // cache sized it); both textures are BGRA8Unorm and alive until the command buffer completes (the frame
+        // cache sized it); both textures have the surface's format and are alive until the command buffer completes (the frame
         // retains them).
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -547,6 +554,7 @@ fn draw_materials(
 fn new_pyramid(
     device: &ProtocolObject<dyn MTLDevice>,
     (width, height): (u32, u32),
+    format: MTLPixelFormat,
 ) -> Result<Pyramid> {
     let descriptor = MTLTextureDescriptor::new();
     // SAFETY: the size is positive (whole granules) and the level count fits it.
@@ -555,7 +563,7 @@ fn new_pyramid(
         descriptor.setHeight(height as usize);
         descriptor.setMipmapLevelCount(MAX_LEVELS as usize + 1);
     }
-    descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    descriptor.setPixelFormat(format);
     descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
     descriptor.setStorageMode(MTLStorageMode::Private);
     let texture = device
@@ -566,7 +574,7 @@ fn new_pyramid(
             // SAFETY: the level exists (the texture has MAX_LEVELS + 1) and the view keeps its format and type.
             unsafe {
                 texture.newTextureViewWithPixelFormat_textureType_levels_slices(
-                    MTLPixelFormat::BGRA8Unorm,
+                    format,
                     MTLTextureType::Type2D,
                     NSRange::new(level, 1),
                     NSRange::new(0, 1),
@@ -581,6 +589,7 @@ fn new_pyramid(
 fn build_downsample_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
+    format: MTLPixelFormat,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let function = |name: &str| {
         library
@@ -592,8 +601,7 @@ fn build_downsample_pipeline(
     descriptor.setVertexFunction(Some(&*function("backdrop_fullscreen_vertex")?));
     descriptor.setFragmentFunction(Some(&*function("backdrop_downsample_fragment")?));
     // SAFETY: Index zero is within the pipeline's color attachment array.
-    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }
-        .setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .context("creating backdrop_downsample render pipeline")

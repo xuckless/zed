@@ -243,38 +243,43 @@ fn material(i: MaterialInput) -> vec4<f32> {
             ("it reads out to its reach", 24., 24., (16, 16), BLUE),
             ("the frame beside it is untouched", 24., 24., (40, 16), BLUE),
         ];
-        let mut renderer =
-            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
-        for (name, offset, reach, (x, y), expected) in rows {
-            let mut scene = Scene::default();
-            scene.material_shaders = shaders.clone();
-            scene.insert_primitive(quad(0., 32., gpui::red()));
-            scene.insert_primitive(quad(32., 32., gpui::blue()));
-            let bounds = Bounds::new(
-                point(8.0.into(), 0.0.into()),
-                size(16.0.into(), 32.0.into()),
-            );
-            scene.insert_primitive(PaintCustomMaterial {
-                order: 0,
-                tier: MaterialTier::Full,
-                corner_shape: Default::default(),
-                bounds,
-                content_mask: ContentMask { bounds },
-                corner_radii: Corners::all(8.0.into()),
-                material: CustomMaterial::new(behind, gpui::green())
-                    .param(0, [offset, 0., 0., 0.])
-                    .reach(reach),
-                time: 0.,
-                scale: 1.,
-            });
-            scene.finish();
-            let image =
-                renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(32)))?;
-            let actual = image.get_pixel(x, y).0;
-            assert!(
-                actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3),
-                "{name}: pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
-            );
+        // On the SDR surface and the high range one (patch 0160: the pipeline and pyramid follow its format).
+        for range in [gpui::DynamicRange::Standard, gpui::DynamicRange::High] {
+            let mut renderer = MetalRenderer::new_headless_with_range(
+                Arc::new(Mutex::new(InstanceBufferPool::default())),
+                range,
+            )?;
+            for (name, offset, reach, (x, y), expected) in rows {
+                let mut scene = Scene::default();
+                scene.material_shaders = shaders.clone();
+                scene.insert_primitive(quad(0., 32., gpui::red()));
+                scene.insert_primitive(quad(32., 32., gpui::blue()));
+                let bounds = Bounds::new(
+                    point(8.0.into(), 0.0.into()),
+                    size(16.0.into(), 32.0.into()),
+                );
+                scene.insert_primitive(PaintCustomMaterial {
+                    order: 0,
+                    tier: MaterialTier::Full,
+                    corner_shape: Default::default(),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::all(8.0.into()),
+                    material: CustomMaterial::new(behind, gpui::green())
+                        .param(0, [offset, 0., 0., 0.])
+                        .reach(reach),
+                    time: 0.,
+                    scale: 1.,
+                });
+                scene.finish();
+                let image = renderer
+                    .render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(32)))?;
+                let actual = image.get_pixel(x, y).0;
+                assert!(
+                    actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3),
+                    "{name} ({range:?}): pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
+                );
+            }
         }
         Ok(())
     }

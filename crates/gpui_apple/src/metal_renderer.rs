@@ -9,7 +9,7 @@ use gpui::{
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
+use objc2_core_graphics::CGColorSpace;
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
@@ -47,6 +47,8 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 #[path = "metal_backdrop.rs"]
 mod backdrop;
+#[path = "metal_hdr.rs"]
+mod hdr;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -55,8 +57,9 @@ pub fn new_renderer(
     context: self::Context,
     transparent: bool,
     use_display_p3: bool,
+    dynamic_range: gpui::DynamicRange,
 ) -> Result<Renderer> {
-    MetalRenderer::new(context, transparent, use_display_p3)
+    MetalRenderer::new(context, transparent, use_display_p3, dynamic_range)
 }
 
 pub struct InstanceBufferPool {
@@ -158,6 +161,8 @@ pub struct MetalRenderer {
     /// The GPU time of the latest finished frame in nanoseconds, 0 once read: written by each frame's completion
     /// handler, taken by the window's frame-time governor (patch 0156).
     gpu_frame_nanos: Arc<AtomicU64>,
+    /// What the layer is and every pipeline draws to (metal_hdr.rs).
+    surface: hdr::Surface,
 }
 
 impl MetalRenderer {
@@ -166,11 +171,19 @@ impl MetalRenderer {
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
         transparent: bool,
         use_display_p3: bool,
+        dynamic_range: gpui::DynamicRange,
     ) -> Result<Self> {
         let device = Self::create_device()?;
         let layer = CAMetalLayer::new();
-        Self::configure_layer(&layer, &device, transparent, use_display_p3);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        let surface = hdr::surface(dynamic_range, use_display_p3);
+        Self::configure_layer(&layer, &device, transparent, surface);
+        Self::new_internal(
+            device,
+            Some(layer),
+            !transparent,
+            instance_buffer_pool,
+            surface,
+        )
     }
 
     /// Creates a renderer for a CAMetalLayer owned by a platform view, such as
@@ -180,28 +193,35 @@ impl MetalRenderer {
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
         layer: &CAMetalLayer,
         transparent: bool,
+        dynamic_range: gpui::DynamicRange,
     ) -> Result<Self> {
         let device = Self::create_device()?;
         let layer = layer.retain();
-        Self::configure_layer(&layer, &device, transparent, false);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        let surface = hdr::surface(dynamic_range, false);
+        Self::configure_layer(&layer, &device, transparent, surface);
+        Self::new_internal(
+            device,
+            Some(layer),
+            !transparent,
+            instance_buffer_pool,
+            surface,
+        )
     }
 
     fn configure_layer(
         layer: &CAMetalLayer,
         device: &ProtocolObject<dyn MTLDevice>,
         transparent: bool,
-        use_display_p3: bool,
+        surface: hdr::Surface,
     ) {
         layer.setDevice(Some(device));
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        if use_display_p3 {
-            // SAFETY: The constant is extern, from Core Graphics
-            let display_p3_name = unsafe { kCGColorSpaceDisplayP3 };
-            if let Some(display_p3_color_space) = CGColorSpace::with_name(Some(display_p3_name)) {
-                layer.setColorspace(Some(&display_p3_color_space));
+        layer.setPixelFormat(surface.pixel_format);
+        layer.setWantsExtendedDynamicRangeContent(surface.extended());
+        if let Some(colour_space) = surface.colour_space {
+            if let Some(colour_space) = CGColorSpace::with_name(Some(colour_space.name())) {
+                layer.setColorspace(Some(&colour_space));
             } else {
-                log::error!("unable to create the Display P3 color space");
+                log::error!("unable to create the {colour_space:?} colour space");
             }
         }
         // Support direct-to-display rendering if the window is not transparent
@@ -229,8 +249,19 @@ impl MetalRenderer {
     /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
+        Self::new_headless_with_range(instance_buffer_pool, gpui::DynamicRange::Standard)
+    }
+
+    /// A headless renderer drawing `dynamic_range`'s surface: `High` renders to `RGBA16Float`, read back with
+    /// `render_scene_to_rgba_f32` (or clamped by `render_scene_to_image`).
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    pub fn new_headless_with_range(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        dynamic_range: gpui::DynamicRange,
+    ) -> Result<Self> {
         let device = Self::create_device()?;
-        Self::new_internal(device, None, true, instance_buffer_pool)
+        let surface = hdr::surface(dynamic_range, false);
+        Self::new_internal(device, None, true, instance_buffer_pool, surface)
     }
 
     #[cfg(target_os = "macos")]
@@ -267,7 +298,9 @@ impl MetalRenderer {
         layer: Option<Retained<CAMetalLayer>>,
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        surface: hdr::Surface,
     ) -> Result<Self> {
+        let format = surface.pixel_format;
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .newLibraryWithSource_options_error(
@@ -297,7 +330,7 @@ impl MetalRenderer {
             "path_tiles",
             "path_tile_vertex",
             "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         let shadows_pipeline_state = build_pipeline_state(
@@ -306,7 +339,7 @@ impl MetalRenderer {
             "shadows",
             "shadow_vertex",
             "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         let quads_pipeline_state = build_pipeline_state(
@@ -315,7 +348,7 @@ impl MetalRenderer {
             "quads",
             "quad_vertex",
             "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
@@ -324,7 +357,7 @@ impl MetalRenderer {
             "opaque_quads",
             "opaque_quad_vertex",
             "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             false,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
@@ -333,7 +366,7 @@ impl MetalRenderer {
             "underlines",
             "underline_vertex",
             "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
@@ -342,7 +375,7 @@ impl MetalRenderer {
             "monochrome_sprites",
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
@@ -351,7 +384,7 @@ impl MetalRenderer {
             "polychrome_sprites",
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
@@ -360,7 +393,7 @@ impl MetalRenderer {
             "surfaces",
             "surface_vertex",
             "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             true,
         )?;
         // Blending is off so that the transparent output replaces what was drawn beneath it.
@@ -370,11 +403,11 @@ impl MetalRenderer {
             "native_views",
             "native_view_vertex",
             "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            format,
             false,
         )?;
 
-        let backdrops = backdrop::Backdrops::new(&device, &library)?;
+        let backdrops = backdrop::Backdrops::new(&device, &library, format)?;
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
@@ -428,6 +461,7 @@ impl MetalRenderer {
             headless_render_target: None,
             custom_materials: Default::default(),
             gpu_frame_nanos: Arc::default(),
+            surface,
         })
     }
 
@@ -665,6 +699,17 @@ impl MetalRenderer {
     /// back, without presenting anything.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+        let texture = self.render_offscreen_texture(scene, size)?;
+        read_texture_to_image(&texture)
+    }
+
+    /// Renders a scene into a new CPU-readable texture of `size` in the surface's format and waits for it.
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    fn render_offscreen_texture(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -675,7 +720,7 @@ impl MetalRenderer {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
         }
-        texture_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        texture_descriptor.setPixelFormat(self.surface.pixel_format);
         texture_descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         // Like the atlas, only Apple GPUs can create shared textures on macOS;
         // Intel Macs cannot, even with unified memory. iOS has no managed storage.
@@ -706,7 +751,7 @@ impl MetalRenderer {
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
 
-        read_texture_to_image(&target_texture)
+        Ok(target_texture)
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -733,7 +778,7 @@ impl MetalRenderer {
                     texture_descriptor.setWidth(size.width.0 as usize);
                     texture_descriptor.setHeight(size.height.0 as usize);
                 }
-                texture_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+                texture_descriptor.setPixelFormat(self.surface.pixel_format);
                 texture_descriptor
                     .setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
                 texture_descriptor.setStorageMode(MTLStorageMode::Private);
@@ -772,7 +817,7 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
         self.custom_materials
-            .prepare(&self.device, scene, MTLPixelFormat::BGRA8Unorm);
+            .prepare(&self.device, scene, self.surface.pixel_format);
 
         let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
@@ -899,7 +944,7 @@ impl MetalRenderer {
                         scene,
                         shader,
                         range,
-                        MTLPixelFormat::BGRA8Unorm,
+                        self.surface.pixel_format,
                         [
                             i32::from(viewport_size.width) as f32,
                             i32::from(viewport_size.height) as f32,
@@ -1442,6 +1487,15 @@ fn bind_globals(
 fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
     let width = texture.width() as u32;
     let height = texture.height() as u32;
+    // A high range surface: its floats, clamped to bytes as an SDR display would show them.
+    if texture.pixelFormat() == MTLPixelFormat::RGBA16Float {
+        let pixels = hdr::read_rgba_f32(texture)?
+            .iter()
+            .flat_map(|texel| texel.map(|value| (value.clamp(0., 1.) * 255.).round() as u8))
+            .collect();
+        return RgbaImage::from_raw(width, height, pixels)
+            .context("creating RGBA image from float pixel data");
+    }
     let bytes_per_row = width as usize * 4;
     let mut pixels = vec![0u8; height as usize * bytes_per_row];
 
@@ -1817,7 +1871,12 @@ mod tests {
 
     #[test]
     fn render_to_image_rejects_zero_sized_layer() -> Result<()> {
-        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let mut renderer = MetalRenderer::new(
+            Default::default(),
+            false,
+            false,
+            gpui::DynamicRange::Standard,
+        )?;
         for (width, height) in [(0, 0), (0, 64), (64, 0)] {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());

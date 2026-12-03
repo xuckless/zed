@@ -6,7 +6,7 @@ use crate::{
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
-use crate::{GpuTier, PaintBackdrop, PaintCustomMaterial};
+use crate::{DynamicRange, GpuTier, PaintBackdrop, PaintCustomMaterial};
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -74,6 +74,8 @@ pub(crate) struct TestWindowState {
     pub(crate) a11y: super::a11y::TestA11y,
     gpu_tier: GpuTier,
     gpu_frame_time: Option<std::time::Duration>,
+    dynamic_range: DynamicRange,
+    display_headroom: f32,
     backdrops: Vec<PaintBackdrop>,
     custom_materials: Vec<PaintCustomMaterial>,
 }
@@ -144,6 +146,8 @@ impl TestWindow {
             haptics: Vec::new(),
             gpu_tier: GpuTier::None,
             gpu_frame_time: None,
+            dynamic_range: params.dynamic_range,
+            display_headroom: 1.0,
             backdrops: Vec::new(),
             custom_materials: Vec::new(),
             virtual_keyboard_dismissals: 0,
@@ -265,6 +269,11 @@ impl TestWindow {
     /// Makes the window report `gpu_tier` from the next draw on, as a renderer that draws backdrops would.
     pub fn set_gpu_tier(&self, gpu_tier: GpuTier) {
         self.0.lock().gpu_tier = gpu_tier;
+    }
+
+    /// Makes the window's display report `headroom` (1.0 = SDR, the default), as an EDR or HDR display would.
+    pub fn set_display_headroom(&self, headroom: f32) {
+        self.0.lock().display_headroom = headroom;
     }
 
     /// Makes the window report `gpu_frame_time` for every frame from the next draw on, as a renderer timing its
@@ -859,6 +868,11 @@ impl PlatformWindow for TestWindow {
 
     fn gpu_frame_time(&self) -> Option<std::time::Duration> {
         self.0.lock().gpu_frame_time
+    }
+
+    fn hdr_headroom(&self) -> f32 {
+        let state = self.0.lock();
+        state.dynamic_range.headroom(state.display_headroom)
     }
 
     fn window_decorations(&self) -> Decorations {

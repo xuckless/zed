@@ -436,7 +436,7 @@ impl IosWindow {
     #[allow(deprecated)] // Window construction can precede scene connection.
     pub fn new(
         _handle: AnyWindowHandle,
-        _params: WindowParams,
+        params: WindowParams,
         platform: &Rc<IosPlatformState>,
     ) -> anyhow::Result<Self> {
         // Create the window on the main screen
@@ -472,6 +472,7 @@ impl IosWindow {
                 .downcast_ref::<CAMetalLayer>()
                 .ok_or_else(|| anyhow::anyhow!("UIKit view must have a CAMetalLayer"))?,
             false,
+            params.dynamic_range,
         )?;
         let pixel_w = (screen_bounds_cg.size.width * scale) as i32;
         let pixel_h = (screen_bounds_cg.size.height * scale) as i32;
@@ -1455,6 +1456,12 @@ impl PlatformWindow for IosWindow {
 
     fn gpu_frame_time(&self) -> Option<std::time::Duration> {
         self.renderer.lock().gpu_frame_time()
+    }
+
+    fn hdr_headroom(&self) -> f32 {
+        // Read live: it follows the screen's brightness and the system's EDR budget.
+        let display_headroom = self.window.screen().currentEDRHeadroom() as f32;
+        self.renderer.lock().dynamic_range().headroom(display_headroom)
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {

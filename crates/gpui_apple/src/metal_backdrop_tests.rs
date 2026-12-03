@@ -331,20 +331,24 @@ fn keep(name: &str, image: &RgbaImage) {
 }
 
 /// Every row of the shared golden set (`goldens/material/` in the Parallax repository, beside the fork crates as
-/// `scripts/patch-test.sh` links it), rendered by Metal, matches the wgpu render within its ΔE bound.
+/// `scripts/patch-test.sh` links it), rendered by Metal, matches the wgpu render within its ΔE bound: on the SDR
+/// surface and on the high range one (patch 0160: the pyramid and pipelines follow the float format).
 #[test]
 fn golden_rows() {
     let goldens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../goldens/material");
-    let mut renderer = MetalRenderer::new_headless(Default::default()).expect("a Metal device");
     let mut failed = Vec::new();
-    for (name, scene) in material_goldens::golden_rows() {
-        let image = renderer
-            .render_scene_to_image(&scene, material_goldens::GOLDEN_SIZE)
-            .expect("rendered");
-        keep(&format!("golden-{name}"), &image);
-        match material_goldens::check_golden(&goldens, name, &image) {
-            Ok(diff) => println!("golden {name}: {diff:?}"),
-            Err(failure) => failed.push(failure),
+    for range in [gpui::DynamicRange::Standard, gpui::DynamicRange::High] {
+        let mut renderer = MetalRenderer::new_headless_with_range(Default::default(), range)
+            .expect("a Metal device");
+        for (name, scene) in material_goldens::golden_rows() {
+            let image = renderer
+                .render_scene_to_image(&scene, material_goldens::GOLDEN_SIZE)
+                .expect("rendered");
+            keep(&format!("golden-{name}-{range:?}"), &image);
+            match material_goldens::check_golden(&goldens, name, &image) {
+                Ok(diff) => println!("golden {name} ({range:?}): {diff:?}"),
+                Err(failure) => failed.push(failure),
+            }
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
@@ -575,8 +579,13 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
 fn gpu_time() {
     let (width, height) = (1170, 2532);
     let viewport = size(DevicePixels(width), DevicePixels(height));
-    let mut renderer =
-        MetalRenderer::new(Default::default(), false, false).expect("a Metal device");
+    let mut renderer = MetalRenderer::new(
+        Default::default(),
+        false,
+        false,
+        gpui::DynamicRange::Standard,
+    )
+    .expect("a Metal device");
     renderer.update_drawable_size(viewport);
     let layer = renderer.layer.clone().expect("a layer-backed renderer");
     let library = renderer

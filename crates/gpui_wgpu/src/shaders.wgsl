@@ -150,7 +150,8 @@ struct Background {
     solid: Hsla,
     gradient_angle_or_pattern_height: f32,
     colors: array<LinearColorStop, 2>,
-    pad: u32,
+    // How many times SDR white's light (1 = as the colours say).
+    brightness: f32,
 }
 
 struct AtlasTextureId {
@@ -451,6 +452,9 @@ fn prepare_background(background: Background) -> PreparedBackground {
         // interpolation space once avoids converting at every stop evaluation.
         result.color0 = hsla_to_rgba(background.colors[0].color);
         result.color1 = hsla_to_rgba(background.colors[1].color);
+        // The fill's brightness scales linear light (1 at SDR, an exact no-op).
+        result.color0 = vec4<f32>(result.color0.rgb * background.brightness, result.color0.a);
+        result.color1 = vec4<f32>(result.color1.rgb * background.brightness, result.color1.a);
         if (background.color_space == 0u) {
             result.color0 = linear_to_srgba(result.color0);
             result.color1 = linear_to_srgba(result.color1);
@@ -459,7 +463,8 @@ fn prepare_background(background: Background) -> PreparedBackground {
             result.color1 = linear_srgb_to_oklab(result.color1);
         }
     } else {
-        result.color0 = hsla_to_rgba(background.solid);
+        let solid = hsla_to_rgba(background.solid);
+        result.color0 = vec4<f32>(solid.rgb * background.brightness, solid.a);
     }
 
     return result;
@@ -1034,7 +1039,7 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.position.z = quad_depth(quad_id);
-    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    out.color = blend_color(prepare_background(quad.background).color0, 1.0);
     return out;
 }
 

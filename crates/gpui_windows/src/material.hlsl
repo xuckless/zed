@@ -375,5 +375,6 @@ float4 backdrop_material_fragment(BackdropFragmentInput input): SV_Target {
     c = lerp(c, tint, m.show.x) * (1.0 - dim);
     // Stained glass filters light.
     c = c * lerp(float3(1.0, 1.0, 1.0), tint, m.show.y * cov) + add + glow;
-    return float4(c, cov * m.surface.w);
+    // An SDR material: clamped here as an 8-bit target does, so a float (HDR) surface draws the same glass.
+    return float4(saturate(c), cov * m.surface.w);
 }

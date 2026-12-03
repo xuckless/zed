@@ -106,7 +106,7 @@ fn read_background(cursor: ptr<function, InstanceCursor>) -> Background {
             read_color_stop(cursor),
             read_color_stop(cursor),
         ),
-        read_word(cursor),
+        read_f32(cursor),
     );
 }
 
@@ -182,7 +182,7 @@ fn load_quad(instance_id: u32) -> Quad {
                     values6.z,
                 ),
             ),
-            texel6.w,
+            values6.w,
         ),
         Hsla(values7.x, values7.y, values7.z, values7.w),
         Corners(values8.x, values8.y, values8.z, values8.w),

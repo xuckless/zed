@@ -1046,6 +1046,7 @@ impl MacWindow {
             window_min_size,
             tabbing_identifier,
             use_display_p3,
+            dynamic_range,
             ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
@@ -1055,7 +1056,8 @@ impl MacWindow {
         marker: MainThreadMarker,
     ) -> Result<Self> {
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            let renderer =
+                renderer::new_renderer(renderer_context, false, use_display_p3, dynamic_range)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -2361,6 +2363,21 @@ impl PlatformWindow for MacWindow {
 
     fn gpu_frame_time(&self) -> Option<std::time::Duration> {
         self.0.lock().renderer.gpu_frame_time()
+    }
+
+    fn hdr_headroom(&self) -> f32 {
+        let state = self.0.lock();
+        // Read live: it follows the window across screens and the display's brightness.
+        // SAFETY: `native_window` is the NSWindow this state owns; `screen` returns nil or a screen.
+        let screen: *mut AnyObject = unsafe { msg_send![state.native_window, screen] };
+        let display_headroom = if screen.is_null() {
+            1.0
+        } else {
+            // SAFETY: a non-null `screen` is the window's NSScreen, alive while the window is.
+            let screen = unsafe { &*screen.cast::<NSScreen>() };
+            screen.maximumExtendedDynamicRangeColorComponentValue() as f32
+        };
+        state.renderer.dynamic_range().headroom(display_headroom)
     }
 
     fn debug_state(&self) -> serde_json::Value {

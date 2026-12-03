@@ -67,7 +67,8 @@ struct Background {
     Hsla solid;
     float gradient_angle_or_pattern_height;
     LinearColorStop colors[2];
-    uint pad;
+    // How many times SDR white's light (1 = as the colours say).
+    float brightness;
 };
 
 struct PreparedBackground {
@@ -349,6 +350,23 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii, uint corner_shape
     return corner_sdf(corner_center_to_point, corner_radius, corner_shape);
 }
 
+// The fill's brightness scales linear light exactly: these colours reach the
+// frame encoded, and the scRGB decode pass decodes them with the sRGB curve
+// (mirrored below 0, continued above 1, as extended_srgb_to_linear), so they
+// are decoded with it, scaled and encoded again. Brightness 1 leaves them
+// untouched, so SDR output is bit for bit as before.
+float3 brighten(float3 encoded, float brightness) {
+    if (brightness == 1.0) {
+        return encoded;
+    }
+    float3 magnitude = abs(encoded);
+    float3 light = sign(encoded) * brightness *
+        (magnitude < 0.04045 ? magnitude / 12.92 : pow((magnitude + 0.055) / 1.055, 2.4));
+    magnitude = abs(light);
+    return sign(light) *
+        (magnitude < 0.0031308 ? magnitude * 12.92 : 1.055 * pow(magnitude, 1.0 / 2.4) - 0.055);
+}
+
 PreparedBackground prepare_background(Background background) {
     PreparedBackground output;
     output.tag = background.tag;
@@ -357,6 +375,8 @@ PreparedBackground prepare_background(Background background) {
     if (background.tag == 1) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
         output.color1 = hsla_to_rgba(background.colors[1].color);
+        output.color0.rgb = brighten(output.color0.rgb, background.brightness);
+        output.color1.rgb = brighten(output.color1.rgb, background.brightness);
         // Interpolating in Oklab means converting the endpoints once rather
         // than at every stop evaluation.
         if (background.color_space == 1) {
@@ -365,6 +385,7 @@ PreparedBackground prepare_background(Background background) {
         }
     } else {
         output.color0 = hsla_to_rgba(background.solid);
+        output.color0.rgb = brighten(output.color0.rgb, background.brightness);
     }
 
     return output;
@@ -907,7 +928,7 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
 
     output.position = to_device_position_impl(vertex.position);
     output.position.z = quad_depth(quad_id);
-    output.color = hsla_to_rgba(quad.background.solid);
+    output.color = prepare_background(quad.background).color0;
     return output;
 }
 

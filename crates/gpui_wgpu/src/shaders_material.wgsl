@@ -357,7 +357,8 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     c = mix(c, tint, milk) * (1.0 - dim);
     // Stained glass filters light.
     c = c * mix(vec3<f32>(1.0), tint, stain * cov) + add;
-    return blend_color(vec4<f32>(c, 1.0), cov * opacity);
+    // An SDR material: clamped here as an 8-bit target does, so a float (HDR) surface draws the same glass.
+    return blend_color(vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), cov * opacity);
 }
 
 // --- backdrop pyramid and indirect frame --- //

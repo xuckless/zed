@@ -482,7 +482,7 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
       to_device_position_impl(clipped.position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
   return OpaqueQuadFragmentInput{device_position,
-                                 hsla_to_rgba(quad.background.solid)};
+                                 prepare_background(quad.background).color0};
 }
 
 fragment float4 opaque_quad_fragment(OpaqueQuadFragmentInput input
@@ -1277,6 +1277,24 @@ float4 over(float4 below, float4 above) {
   return float4(premultiplied / (alpha == 0.0 ? 1.0 : alpha), alpha);
 }
 
+// The fill's brightness scales linear light exactly: the colours here reach
+// the surface encoded, and an extended sRGB surface decodes them with the sRGB
+// curve (mirrored below 0, continued above 1), so they are decoded with it,
+// scaled and encoded again. Brightness 1 leaves them untouched, so SDR output
+// is bit for bit as before.
+float3 brighten(float3 encoded, float brightness) {
+  if (brightness == 1.0) {
+    return encoded;
+  }
+  float3 magnitude = abs(encoded);
+  float3 light = sign(encoded) * brightness *
+                 select(pow((magnitude + 0.055) / 1.055, float3(2.4)),
+                        magnitude / 12.92, magnitude < 0.04045);
+  magnitude = abs(light);
+  return sign(light) * select(1.055 * pow(magnitude, float3(1.0 / 2.4)) - 0.055,
+                              magnitude * 12.92, magnitude < 0.0031308);
+}
+
 PreparedBackground prepare_background(Background background) {
   PreparedBackground prepared;
   prepared.tag = background.tag;
@@ -1285,6 +1303,8 @@ PreparedBackground prepare_background(Background background) {
   if (background.tag == 1u) {
     prepared.color0 = hsla_to_rgba(background.colors[0].color);
     prepared.color1 = hsla_to_rgba(background.colors[1].color);
+    prepared.color0.rgb = brighten(prepared.color0.rgb, background.brightness);
+    prepared.color1.rgb = brighten(prepared.color1.rgb, background.brightness);
     // Interpolating in Oklab means converting the endpoints once rather
     // than at every stop evaluation.
     if (background.color_space == 1u) {
@@ -1293,6 +1313,7 @@ PreparedBackground prepare_background(Background background) {
     }
   } else {
     prepared.color0 = hsla_to_rgba(background.solid);
+    prepared.color0.rgb = brighten(prepared.color0.rgb, background.brightness);
   }
 
   return prepared;

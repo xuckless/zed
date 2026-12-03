@@ -782,8 +782,14 @@ pub struct Background {
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// How many times SDR white's light the fill gives (1.0 = as its colours say). It takes the slot repr(C)
+    /// kept as padding, so the GPU layout is unchanged. See [`Background::brightness`].
+    #[serde(default = "sdr_brightness")]
+    pub(crate) brightness: f32,
+}
+
+fn sdr_brightness() -> f32 {
+    1.0
 }
 
 impl std::fmt::Debug for Background {
@@ -818,7 +824,7 @@ impl Default for Background {
             color_space: ColorSpace::default(),
             gradient_angle_or_pattern_height: 0.0,
             colors: [LinearColorStop::default(), LinearColorStop::default()],
-            pad: 0,
+            brightness: sdr_brightness(),
         }
     }
 }
@@ -922,6 +928,15 @@ impl Background {
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>
     pub fn color_space(mut self, color_space: ColorSpace) -> Self {
         self.color_space = color_space;
+        self
+    }
+
+    /// Scales the fill's light by `brightness` (linear light; 1.0, the default, leaves it as is), so it can be
+    /// brighter than white. A window with [`crate::DynamicRange::High`] shows it up to
+    /// [`crate::Window::hdr_headroom`]; an SDR window clamps it at white. Below 1 dims the fill; negative counts
+    /// as 0.
+    pub fn brightness(mut self, brightness: f32) -> Self {
+        self.brightness = brightness.max(0.0);
         self
     }
 
