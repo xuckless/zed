@@ -133,8 +133,10 @@ impl NativeView {
             Some(update) => {
                 check_graft(&update)?;
                 let tree_id = tree_id(self.0.id);
+                let mut update = TreeUpdate { tree_id, ..update };
+                crate::window::a11y::password::mask_passwords(&mut update);
                 Some(Graft {
-                    update: TreeUpdate { tree_id, ..update },
+                    update,
                     delivery: Delivery::Pending,
                 })
             }

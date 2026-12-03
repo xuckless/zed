@@ -79,7 +79,7 @@ pub(crate) mod a11y;
 mod native_view;
 mod prompts;
 
-pub use a11y::A11ySubtreeBuilder;
+pub use a11y::{A11ySubtreeBuilder, PASSWORD_MASKING_CHARACTER};
 pub use a11y::announce::{Assertiveness, LIVE_MESSAGE_DURATION};
 use native_view::NativeViewState;
 pub use native_view::{InvalidGraft, NativeView, NativeViewA11yNode, NativeViewId};

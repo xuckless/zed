@@ -102,6 +102,8 @@ use crate::*;
 
 pub(crate) mod announce;
 mod aria_sets;
+pub(crate) mod password;
+pub use password::PASSWORD_MASKING_CHARACTER;
 pub(crate) mod debug;
 pub(crate) mod scroll;
 
@@ -622,12 +624,14 @@ impl A11yNodeBuilder {
         };
 
         let nodes = std::mem::take(&mut self.all_nodes);
-        let update = TreeUpdate {
+        let mut update = TreeUpdate {
             nodes,
             tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
             tree_id: accesskit::TreeId::ROOT,
             focus,
         };
+        // Here, not as nodes are pushed: a node stays mutable on the stack (`A11ySubtreeBuilder::parent_node`).
+        password::mask_passwords(&mut update);
 
         Self::repair_tree_update(update)
     }

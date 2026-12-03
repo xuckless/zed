@@ -377,3 +377,31 @@ fn a_tree_accesskit_cannot_take_is_refused(cx: &mut TestAppContext) {
         assert!(!graft, "{name}: no graft");
     }
 }
+
+/// A password field in a grafted tree reaches the adapter masked, as the window's own do (window/a11y/password.rs).
+#[crate::test]
+fn a_grafted_password_is_masked(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx);
+    cx.update(|_, cx| {
+        let mut update = page("Home");
+        let mut field = Node::new(Role::PasswordInput);
+        field.set_value("hunter2");
+        update.nodes[0].1.push_child(NodeId(3));
+        update.nodes.push((NodeId(3), field));
+        host.read(cx)
+            .view
+            .clone()
+            .set_accessibility_tree(Some(update), cx)
+            .expect("a whole tree");
+    });
+    cx.simulate_a11y_activation();
+    let values: Vec<String> = cx
+        .a11y_tree_updates()
+        .iter()
+        .filter(|update| update.tree_id != TreeId::ROOT)
+        .flat_map(|update| &update.nodes)
+        .filter(|(_, node)| node.role() == Role::PasswordInput)
+        .filter_map(|(_, node)| node.value().map(str::to_owned))
+        .collect();
+    assert_eq!(values, vec!["\u{2022}".repeat(7)]);
+}
