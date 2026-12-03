@@ -311,9 +311,22 @@ define_class!(
     }
 
     unsafe impl UIGestureRecognizerDelegate for MetalView {
-        // Only the back-gesture recognizer uses this view as its delegate.
+        // Only the back-gesture recognizer uses this view as its delegate. The selector is also
+        // UIView's own `gestureRecognizerShouldBegin:`, which UIKit asks for every recognizer whose
+        // touches reach this view (UISlider's override, in Apple's documentation): those get UIView's
+        // answer, so a context menu, the trackpad scroll or an app's own recognizer can begin.
         #[unsafe(method(gestureRecognizerShouldBegin:))]
         fn gesture_recognizer_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
+            let is_back = recognizer.delegate().is_some_and(|delegate| {
+                std::ptr::eq(
+                    Retained::as_ptr(&delegate).cast::<AnyObject>(),
+                    (self as *const Self).cast::<AnyObject>(),
+                )
+            });
+            if !is_back {
+                // SAFETY: UIView implements this selector; the recognizer is the one UIKit passed.
+                return unsafe { msg_send![super(self), gestureRecognizerShouldBegin: recognizer] };
+            }
             self.ivars()
                 .with_window(|window| window.begin_back_gesture(recognizer))
                 .unwrap_or(false)
