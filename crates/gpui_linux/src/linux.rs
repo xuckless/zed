@@ -57,10 +57,7 @@ mod tests {
     #[test]
     fn blocked_window_input() {
         let touch = |phase| {
-            PlatformInput::Touch(TouchEvent {
-                phase,
-                ..TouchEvent::default()
-            })
+            PlatformInput::Touch(TouchEvent::new(Default::default(), phase, Default::default()))
         };
         let rows = [
             ("a touch ends", touch(TouchPhase::Ended), true),

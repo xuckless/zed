@@ -148,12 +148,12 @@ impl WebWindowInner {
     fn pop_route(&self) -> bool {
         let start_position = BackGestureEvent::key_press_position(self.state.borrow().bounds.size);
         let dispatch = |phase| {
-            let event = PlatformInput::BackGesture(BackGestureEvent {
+            let event = PlatformInput::BackGesture(BackGestureEvent::new(
                 phase,
                 start_position,
-                progress: 0.,
-                source: BackGestureSource::Key,
-            });
+                0.,
+                BackGestureSource::Key,
+            ));
             self.with_callback(|callbacks| &mut callbacks.input, |input| input(event))
         };
         let claimed = dispatch(BackGesturePhase::Started).is_some_and(|result| result.default_prevented);

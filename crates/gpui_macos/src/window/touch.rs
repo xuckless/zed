@@ -535,10 +535,7 @@ mod tests {
         for (name, pushes, expected) in rows {
             let mut queue = TouchQueue::default();
             for &(phase, deliverable) in pushes {
-                let event = TouchEvent {
-                    phase,
-                    ..TouchEvent::default()
-                };
+                let event = TouchEvent::new(Default::default(), phase, Default::default());
                 queue.push(event, deliverable);
             }
             let got: Vec<_> = std::iter::from_fn(|| queue.pop())

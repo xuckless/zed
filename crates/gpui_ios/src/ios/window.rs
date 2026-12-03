@@ -809,15 +809,10 @@ impl IosWindowState {
         let position = touch_location_in_view(touch, &self.view);
         self.mouse_position.set(position);
         for (id, phase) in touches {
-            let event = TouchEvent {
-                id,
-                phase,
-                position,
-                predicted_position: None,
-                force: touch_force(touch),
-                device: touch_device(touch),
-                time_stamp: process_info::uptime_instant(touch.timestamp()),
-            };
+            let event = TouchEvent::new(id, phase, position)
+                .with_force(touch_force(touch))
+                .with_device(touch_device(touch))
+                .with_time_stamp(process_info::uptime_instant(touch.timestamp()));
             self.handle_keyboard_dismiss_touch(&event);
             self.input_callback
                 .with(|callback| callback(PlatformInput::Touch(event)));
@@ -932,12 +927,12 @@ impl IosWindowState {
         let claimed = self
             .input_callback
             .with(|callback| {
-                callback(PlatformInput::BackGesture(BackGestureEvent {
-                    phase: BackGesturePhase::Started,
+                callback(PlatformInput::BackGesture(BackGestureEvent::new(
+                    BackGesturePhase::Started,
                     start_position,
-                    progress: 0.,
-                    source: BackGestureSource::EdgeSwipe,
-                }))
+                    0.,
+                    BackGestureSource::EdgeSwipe,
+                )))
             })
             .is_some_and(|result| result.default_prevented);
         self.back_gesture_start

@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use gpui::{Pixels, Point, PointerDevice, TouchEvent, TouchId, TouchPhase};
+use gpui::{Pixels, Point, TouchEvent, TouchId, TouchPhase};
 use gpui_util::collections::FxHashMap;
 
 /// One `wl_touch` event that moves a touch point. `frame` groups events but winit (and GTK, under Flutter) delivers
@@ -75,15 +75,7 @@ impl<S: Clone> Touches<S> {
         let touch = |point: &TouchPoint<S>, phase| {
             (
                 point.surface.clone(),
-                TouchEvent {
-                    id: point.touch_id,
-                    phase,
-                    position: point.location,
-                    predicted_position: None,
-                    force: None,
-                    device: PointerDevice::Touch,
-                    time_stamp,
-                },
+                TouchEvent::new(point.touch_id, phase, point.location).with_time_stamp(time_stamp),
             )
         };
         match event {
@@ -255,7 +247,7 @@ mod tests {
             let expected: Vec<_> = expected
                 .iter()
                 .map(|&(surface, id, phase, x, y)| {
-                    (surface, id, phase, at(x, y), PointerDevice::Touch)
+                    (surface, id, phase, at(x, y), gpui::PointerDevice::Touch)
                 })
                 .collect();
             assert_eq!(out, expected, "{name}");

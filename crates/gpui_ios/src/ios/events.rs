@@ -53,12 +53,12 @@ pub fn back_event(
         }
         _ => return None,
     };
-    Some(BackGestureEvent {
+    Some(BackGestureEvent::new(
         phase,
         start_position,
-        progress: progress as f32,
-        source: BackGestureSource::EdgeSwipe,
-    })
+        progress as f32,
+        BackGestureSource::EdgeSwipe,
+    ))
 }
 
 pub fn touch_location_in_view(touch: &UITouch, view: &UIView) -> Point<Pixels> {

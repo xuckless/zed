@@ -5,8 +5,7 @@ use x11rb::protocol::{
 
 use crate::linux::clock::Clock;
 use gpui::{
-    Modifiers, MouseButton, NavigationDirection, PointerDevice, TouchEvent, TouchId, TouchPhase,
-    point, px,
+    Modifiers, MouseButton, NavigationDirection, TouchEvent, TouchId, TouchPhase, point, px,
 };
 
 pub(crate) enum ButtonOrScroll {
@@ -144,20 +143,16 @@ pub(crate) fn touch_from_xinput(
     let (_, phase) = XI2_TOUCH_PHASES
         .iter()
         .find(|(event_type, _)| *event_type == event.event_type)?;
-    Some(TouchEvent {
-        id: TouchId(u64::from(event.detail)),
-        phase: *phase,
-        // Converted as client.rs converts pointer positions, so touch and mouse agree.
-        position: point(
-            px(event.event_x as f32 / u16::MAX as f32 / scale_factor),
-            px(event.event_y as f32 / u16::MAX as f32 / scale_factor),
-        ),
-        predicted_position: None,
-        // winit leaves force a TODO: XI2 reports pressure only as a per-device valuator.
-        force: None,
-        device: PointerDevice::Touch,
-        time_stamp: clock.at(event.time),
-    })
+    // Converted as client.rs converts pointer positions, so touch and mouse agree.
+    let position = point(
+        px(event.event_x as f32 / u16::MAX as f32 / scale_factor),
+        px(event.event_y as f32 / u16::MAX as f32 / scale_factor),
+    );
+    // No force: winit leaves it a TODO, XI2 reports pressure only as a per-device valuator.
+    Some(
+        TouchEvent::new(TouchId(u64::from(event.detail)), *phase, position)
+            .with_time_stamp(clock.at(event.time)),
+    )
 }
 
 pub(crate) fn get_valuator_axis_index(
@@ -432,14 +427,9 @@ mod tests {
         ];
         for (name, row, scale_factor, expected) in rows {
             let touch = touch_from_xinput(&row.event(), scale_factor, clock);
-            let expected = expected.map(|(id, phase, x, y, age)| TouchEvent {
-                id: TouchId(id),
-                phase,
-                position: point(px(x), px(y)),
-                predicted_position: None,
-                force: None,
-                device: PointerDevice::Touch,
-                time_stamp: Some(clock.now - Duration::from_millis(age)),
+            let expected = expected.map(|(id, phase, x, y, age)| {
+                TouchEvent::new(TouchId(id), phase, point(px(x), px(y)))
+                    .with_time_stamp(Some(clock.now - Duration::from_millis(age)))
             });
             // TouchEvent has no PartialEq; its Debug form shows every field.
             assert_eq!(format!("{touch:?}"), format!("{expected:?}"), "{name}");

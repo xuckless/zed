@@ -11,7 +11,7 @@ use super::{
     touch::{BEGAN, CANCELLED, CHANGED, ENDED, Left, MOVED, RecognizerState, TOUCHING, next_state},
     window_state_if_set,
 };
-use gpui::{PlatformInput, PointerDevice, TouchEvent, TouchPhase, point, px};
+use gpui::{PlatformInput, TouchEvent, TouchPhase, point, px};
 use gpui_apple::process_info::uptime_instant;
 use objc2::{
     class, msg_send,
@@ -115,15 +115,7 @@ fn touch_event(
     (id, phase, position): (gpui::TouchId, TouchPhase, gpui::Point<gpui::Pixels>),
     time_stamp: Option<Instant>,
 ) -> TouchEvent {
-    TouchEvent {
-        id,
-        phase,
-        position,
-        predicted_position: None,
-        force: None,
-        device: PointerDevice::Touch,
-        time_stamp,
-    }
+    TouchEvent::new(id, phase, position).with_time_stamp(time_stamp)
 }
 
 /// One `touches…WithEvent:` callback, `CALLBACK` the `NSTouchPhase` bit it handles (`TouchIds::track_callback`

@@ -475,7 +475,11 @@ impl MouseEvent for TouchDragEvent {}
 /// gesture when it starts; the platform cancels the gesture if no element does.
 /// Every phase is delivered at the start position, so the claiming element
 /// should stay in place while it animates its contents.
+///
+/// Other crates build one with [`BackGestureEvent::new`]: the struct is
+/// `#[non_exhaustive]`, so a new field is not a breaking change.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct BackGestureEvent {
     /// The phase of the gesture.
     pub phase: BackGesturePhase,
@@ -488,6 +492,21 @@ pub struct BackGestureEvent {
 }
 
 impl BackGestureEvent {
+    /// A back gesture's event.
+    pub fn new(
+        phase: BackGesturePhase,
+        start_position: Point<Pixels>,
+        progress: f32,
+        source: BackGestureSource,
+    ) -> Self {
+        Self {
+            phase,
+            start_position,
+            progress,
+            source,
+        }
+    }
+
     /// Where a back press with no pointer ([`BackGestureSource::Key`]) is delivered in a window
     /// of `size`, since back gestures are hit-tested: the left edge, mid-height, where an edge
     /// swipe would start. Every platform that sends key back presses uses it.

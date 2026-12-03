@@ -5,8 +5,8 @@ use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, Image,
     ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, Point, PointerDevice, ScrollDelta, ScrollEvent, ScrollSource,
-    TouchEvent, TouchId, TouchPhase, point, px,
+    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
+    TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
@@ -304,15 +304,10 @@ impl WebWindowInner {
                     this.touch_tap_candidate
                         .set(Some((event.pointer_id(), position)));
                 }
-                this.dispatch_input(PlatformInput::Touch(TouchEvent {
-                    id: touch_id,
-                    phase: TouchPhase::Started,
-                    position,
-                    predicted_position: None,
-                    force: None,
-                    device: PointerDevice::Touch,
-                    time_stamp: event_time_stamp(&event),
-                }));
+                this.dispatch_input(PlatformInput::Touch(
+                    TouchEvent::new(touch_id, TouchPhase::Started, position)
+                        .with_time_stamp(event_time_stamp(&event)),
+                ));
                 // Keyboard and IME focus intentionally do not change here:
                 // whether this touch is a tap or a pan is only known at
                 // release, and only a tap may affect them (see
@@ -379,15 +374,10 @@ impl WebWindowInner {
                 // A recognized tap is dispatched synchronously inside this
                 // call, so the text-input check below sees the state the tap
                 // produced.
-                let dispatch_result = this.dispatch_input(PlatformInput::Touch(TouchEvent {
-                    id: touch_id,
-                    phase: TouchPhase::Ended,
-                    position,
-                    predicted_position: None,
-                    force: None,
-                    device: PointerDevice::Touch,
-                    time_stamp: event_time_stamp(&event),
-                }));
+                let dispatch_result = this.dispatch_input(PlatformInput::Touch(
+                    TouchEvent::new(touch_id, TouchPhase::Ended, position)
+                        .with_time_stamp(event_time_stamp(&event)),
+                ));
 
                 // A keyboard opening or closing mid-gesture reflows the
                 // layout, so the release position no longer refers to the
@@ -497,15 +487,14 @@ impl WebWindowInner {
                 {
                     this.touch_tap_candidate.set(None);
                 }
-                this.dispatch_input(PlatformInput::Touch(TouchEvent {
-                    id: touch_id,
-                    phase: TouchPhase::Cancelled,
-                    position: pointer_position_in_element(&event),
-                    predicted_position: None,
-                    force: None,
-                    device: PointerDevice::Touch,
-                    time_stamp: event_time_stamp(&event),
-                }));
+                this.dispatch_input(PlatformInput::Touch(
+                    TouchEvent::new(
+                        touch_id,
+                        TouchPhase::Cancelled,
+                        pointer_position_in_element(&event),
+                    )
+                    .with_time_stamp(event_time_stamp(&event)),
+                ));
             } else {
                 this.pressed_button.set(None);
             }
@@ -631,15 +620,11 @@ impl WebWindowInner {
                 {
                     this.touch_tap_candidate.set(None);
                 }
-                this.dispatch_input(PlatformInput::Touch(TouchEvent {
-                    id: touch_id,
-                    phase: TouchPhase::Moved,
-                    position,
-                    predicted_position: predicted_pointer_position(&event, position),
-                    force: None,
-                    device: PointerDevice::Touch,
-                    time_stamp: event_time_stamp(&event),
-                }));
+                this.dispatch_input(PlatformInput::Touch(
+                    TouchEvent::new(touch_id, TouchPhase::Moved, position)
+                        .with_predicted_position(predicted_pointer_position(&event, position))
+                        .with_time_stamp(event_time_stamp(&event)),
+                ));
                 return;
             }
 

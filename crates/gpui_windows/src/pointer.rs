@@ -239,15 +239,10 @@ impl Contact {
         force: Option<f32>,
         time_stamp: Option<Instant>,
     ) -> TouchEvent {
-        TouchEvent {
-            id: self.touch,
-            phase,
-            position: self.position,
-            predicted_position: None,
-            force,
-            device: self.device,
-            time_stamp,
-        }
+        TouchEvent::new(self.touch, phase, self.position)
+            .with_force(force)
+            .with_device(self.device)
+            .with_time_stamp(time_stamp)
     }
 }
 
@@ -680,10 +675,7 @@ mod tests {
         for (name, pushes, expected) in rows {
             let mut queue = TouchQueue::default();
             for &(phase, deliverable) in pushes {
-                let event = TouchEvent {
-                    phase,
-                    ..TouchEvent::default()
-                };
+                let event = TouchEvent::new(Default::default(), phase, Default::default());
                 queue.push(event, deliverable);
             }
             let got: Vec<_> = std::iter::from_fn(|| queue.pop())

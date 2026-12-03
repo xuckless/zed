@@ -116,7 +116,11 @@ pub struct TouchId(pub u64);
 /// once, at [`TouchPhase::Started`], occlusion-aware; all subsequent events
 /// for the same [`TouchId`] are delivered to the elements under the starting
 /// position, even after the touch moves outside them.
+///
+/// Other crates build one with [`TouchEvent::new`] and the `with_*` methods: the
+/// struct is `#[non_exhaustive]`, so a new field is not a breaking change.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct TouchEvent {
     /// Which touch this event belongs to.
     pub id: TouchId,
@@ -146,6 +150,42 @@ pub struct TouchEvent {
     /// bunches still measures the finger's speed. `None` when the platform
     /// reports no event time: GPUI then times the touch when it dispatches it.
     pub time_stamp: Option<Instant>,
+}
+
+impl TouchEvent {
+    /// A finger's touch at `position`: no prediction, force or event time.
+    pub fn new(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> Self {
+        Self {
+            id,
+            phase,
+            position,
+            ..Self::default()
+        }
+    }
+
+    /// Sets [`Self::predicted_position`].
+    pub fn with_predicted_position(mut self, predicted_position: Option<Point<Pixels>>) -> Self {
+        self.predicted_position = predicted_position;
+        self
+    }
+
+    /// Sets [`Self::force`].
+    pub fn with_force(mut self, force: Option<f32>) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// Sets [`Self::device`].
+    pub fn with_device(mut self, device: PointerDevice) -> Self {
+        self.device = device;
+        self
+    }
+
+    /// Sets [`Self::time_stamp`].
+    pub fn with_time_stamp(mut self, time_stamp: Option<Instant>) -> Self {
+        self.time_stamp = time_stamp;
+        self
+    }
 }
 
 /// The kind of device behind a pointer event.
