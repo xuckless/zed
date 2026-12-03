@@ -1,8 +1,9 @@
 use crate::{Action, KeyBinding, KeyDownEvent, Keystroke, PlatformInput};
 use crate::{
     AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
-    GlobalElementId, Hitbox, HitboxId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, PaintNativeView, ParentElement, Pixels, Point, Style, Styled, Window, div,
+    GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, PaintNativeView, ParentElement, Pixels, Point,
+    Style, Styled, Window, div,
 };
 use anyhow::{Context as _, Result};
 use gpui_util::collections::FxHashSet;
@@ -376,6 +377,54 @@ impl Window {
             .map(|view| view.id)
     }
 
+    /// Where the window's own content takes mouse input over the shown native
+    /// views: each hitbox inserted after a view's that blocks the mouse
+    /// (`occlude`, `block_mouse_except_scroll`), clipped to that view, that is
+    /// not itself a native view or covered by one painted after it. Every other
+    /// point of a view is the view's (`hit_test_native_view`), so a platform
+    /// whose views hit-test themselves (the web) keeps these regions for the
+    /// window.
+    pub(super) fn native_view_occluders(&self) -> Vec<Bounds<Pixels>> {
+        let hitboxes = &self.rendered_frame.hitboxes;
+        let clipped = |hitbox: &Hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+        let views: Vec<_> = self
+            .rendered_frame
+            .scene
+            .native_views
+            .iter()
+            .filter_map(|native_view| {
+                let index = hitboxes
+                    .iter()
+                    .position(|hitbox| hitbox.id == native_view.hitbox_id)?;
+                Some((index, clipped(&hitboxes[index])))
+            })
+            .collect();
+        views
+            .iter()
+            .flat_map(|&(index, view)| {
+                let views = &views;
+                hitboxes[index + 1..]
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(offset, hitbox)| {
+                        let hb_index = index + 1 + offset;
+                        if hitbox.behavior == HitboxBehavior::Normal
+                            || views.iter().any(|&(view_index, _)| view_index == hb_index)
+                        {
+                            return None;
+                        }
+                        let occluder = clipped(hitbox).intersect(&view);
+                        let covered_by_later_view =
+                            views.iter().any(|&(later_index, later_view)| {
+                                later_index > hb_index
+                                    && occluder.intersect(&later_view) == occluder
+                            });
+                        (!occluder.is_empty() && !covered_by_later_view).then_some(occluder)
+                    })
+            })
+            .collect()
+    }
+
     /// The native view that a mouse event at this position reaches, which is
     /// the one whose hitbox is hovered there, as [`Hitbox::is_hovered`] has it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
@@ -481,7 +530,7 @@ mod tests {
     use crate::{
         Context, Entity, FocusHandle, InputHandler, KeyBinding, Keystroke, Modifiers, MouseButton,
         MouseDownEvent, MouseMoveEvent, Render, ScaledPixels, ScrollEvent, TestAppContext,
-        UTF16Selection, VisualTestContext, WindowHandle, canvas, point, prelude::*, px, rgb,
+        UTF16Selection, VisualTestContext, WindowHandle, canvas, point, prelude::*, px, rgb, size,
     };
     use std::ops::Range;
 
@@ -695,6 +744,61 @@ mod tests {
             platform_window.hit_test_native_view(blocked_except_scroll),
             None
         );
+    }
+
+    /// The cover, painted after the view and taking input, is the window's over
+    /// the view; nothing else is (the view is at (0, 10), the cover at (0, 0),
+    /// both from the fixture).
+    #[gpui::test]
+    fn native_view_occluders_are_the_hitboxes_painted_over_it(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        cx.run_until_parked();
+
+        // The hover watcher over the view blocks nothing, so it is the view's.
+        let blocker_over_view = Bounds::new(point(px(80.), px(80.)), size(px(20.), px(20.)));
+        let cover_over_view = Bounds::new(point(px(0.), px(10.)), size(px(50.), px(40.)));
+        assert_eq!(
+            platform_window.native_view_occluders(),
+            [blocker_over_view, cover_over_view]
+        );
+    }
+
+    #[gpui::test]
+    fn overlapping_native_views_do_not_occlude_each_other(cx: &mut TestAppContext) {
+        struct TwoViews {
+            back: NativeView,
+            front: NativeView,
+        }
+        impl Render for TwoViews {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(200.))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(0.))
+                            .size(px(100.))
+                            .child(self.back.clone()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(0.))
+                            .size(px(100.))
+                            .child(self.front.clone()),
+                    )
+            }
+        }
+        let window = cx.add_window(|window, cx| TwoViews {
+            back: new_native_view(window, cx),
+            front: new_native_view(window, cx),
+        });
+        let platform_window = cx.test_window(window.into());
+        cx.run_until_parked();
+        assert_eq!(platform_window.native_view_occluders(), []);
     }
 
     #[gpui::test]
