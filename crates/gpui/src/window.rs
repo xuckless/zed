@@ -76,6 +76,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+mod bounds_history;
 mod native_view;
 mod prompts;
 
@@ -1093,6 +1094,8 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    /// Window-space bounds recorded by [`Window::record_bounds`] this frame.
+    pub(crate) bounds_records: bounds_history::BoundsRecords,
 }
 
 #[derive(Clone, Default)]
@@ -1103,6 +1106,7 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    bounds_records_index: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1154,6 +1158,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            bounds_records: Default::default(),
         }
     }
 
@@ -1171,6 +1176,7 @@ impl Frame {
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        self.bounds_records.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -5017,10 +5023,12 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            bounds_records_index: self.next_frame.bounds_records.len(),
         }
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        self.reuse_bounds_records(range.start.bounds_records_index..range.end.bounds_records_index);
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -5289,6 +5297,9 @@ impl Window {
             self.next_frame
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
+            self.next_frame
+                .bounds_records
+                .truncate(index.bounds_records_index);
             self.text_system.truncate_layouts(index.line_layout_index);
         }
         result
