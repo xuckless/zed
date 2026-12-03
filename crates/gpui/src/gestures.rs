@@ -129,7 +129,12 @@ impl OngoingScroll {
 /// basis, depending on each platform's support, defaulting to Flutter's
 /// gesture constants (the same on every platform), whose recognizer tests
 /// these values pass.
+///
+/// Fields are added as more of Flutter's tuning is ported, so it is
+/// `#[non_exhaustive]`: start from [`GestureTuning::default`] or the current
+/// tuning and change fields on the copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct GestureTuning {
     /// Distance a touch may travel before it stops being a potential tap and
     /// becomes a pan/drag.

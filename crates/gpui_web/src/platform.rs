@@ -99,12 +99,9 @@ impl WebGestures {
             // matters for touch screens.
             ScrollPhysics::ios()
         };
-        Self {
-            tuning: GestureTuning {
-                scroll_physics,
-                ..GestureTuning::default()
-            },
-        }
+        let mut tuning = GestureTuning::default();
+        tuning.scroll_physics = scroll_physics;
+        Self { tuning }
     }
 }
 
