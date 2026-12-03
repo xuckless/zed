@@ -18,10 +18,14 @@ pub(crate) struct TestA11y {
 impl TestWindow {
     /// Simulates a screen reader connecting: the window builds its accessibility tree from the next frame on.
     pub fn simulate_a11y_activation(&self) {
+        // Unlocked while the window answers: it draws its tree then (patch 0094), which locks this window.
+        let Some(callbacks) = self.0.lock().a11y.callbacks.take() else {
+            return;
+        };
+        let initial = (callbacks.activation)();
         let mut state = self.0.lock();
-        let a11y = &mut state.a11y;
-        let initial = a11y.callbacks.as_ref().and_then(|callbacks| (callbacks.activation)());
-        a11y.tree_updates.extend(initial);
+        state.a11y.callbacks = Some(callbacks);
+        state.a11y.tree_updates.extend(initial);
     }
 
     /// Simulates the screen reader disconnecting.
@@ -134,5 +138,28 @@ mod tests {
             data: None,
         });
         assert_eq!(presses.get(), 1, "the Click reached the listener");
+    }
+
+    /// A one-shot client (uiautomator without TalkBack) reads the activation's answer and leaves before the next
+    /// frame: that answer is the whole tree, not only the root (patch 0094).
+    #[gpui::test]
+    fn activation_answers_with_the_whole_tree(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Button(Rc::new(Cell::new(0))));
+        cx.run_until_parked();
+        cx.simulate_a11y_activation();
+        let updates = cx.a11y_tree_updates();
+        let answer = updates.first().map(|update| {
+            update
+                .nodes
+                .iter()
+                .map(|(_, node)| node.role())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            answer
+                .as_ref()
+                .is_some_and(|roles| roles.contains(&Role::Button)),
+            "the activation's answer holds the button: {answer:?}"
+        );
     }
 }

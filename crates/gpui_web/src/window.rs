@@ -1206,6 +1206,11 @@ impl PlatformWindow for WebWindow {
         }
     }
 
+    // parallax-web's host asks after dropping its state (patch 0094).
+    fn a11y_draws_on_activation(&self) -> bool {
+        true
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.inner.state.borrow().renderer.gpu_specs()
     }

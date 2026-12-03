@@ -1605,6 +1605,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Sent with every tree update.
     fn a11y_native_views(&self, _nodes: &[crate::NativeViewA11yNode]) {}
 
+    /// Whether the adapter's activation may be answered with a frame drawn on the spot (patch 0094): true only where
+    /// the adapter asks holding no borrow that frame's `a11y_native_views` or tree update takes again, on the
+    /// window's thread. The default (macOS, Windows, iOS, Linux) answers with the root and lets the next frame bring
+    /// the rest. See `window/a11y/activation.rs`.
+    fn a11y_draws_on_activation(&self) -> bool {
+        false
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         None

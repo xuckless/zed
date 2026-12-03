@@ -100,6 +100,7 @@
 
 use crate::*;
 
+pub(crate) mod activation;
 pub(crate) mod announce;
 mod aria_sets;
 pub(crate) mod password;
@@ -164,6 +165,8 @@ pub(crate) struct A11y {
     /// The grafted trees the adapter holds: sent since its tree was last new. Cleared whenever a frame's tree is not
     /// sent, so every graft goes out again with the next one.
     pub(crate) grafts_sent: FxHashSet<accesskit::TreeId>,
+    /// Where this frame's tree goes: the platform, or the activation's answer ([`activation`]).
+    pub(crate) destination: activation::Destination,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -198,6 +201,7 @@ impl A11y {
             native_view_nodes: Vec::new(),
             native_view_grafts: Vec::new(),
             grafts_sent: FxHashSet::default(),
+            destination: activation::Destination::default(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),

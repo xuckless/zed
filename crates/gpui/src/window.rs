@@ -2088,6 +2088,9 @@ impl Window {
                 tree_id: accesskit::TreeId::ROOT,
                 focus: ROOT_NODE_ID,
             };
+            let tree_now = platform_window
+                .a11y_draws_on_activation()
+                .then(|| a11y::activation::TreeOnActivation::new(handle, cx.to_async()));
             let (activation_sender, activation_receiver) = async_channel::unbounded::<()>();
             let (deactivation_sender, deactivation_receiver) = async_channel::unbounded::<()>();
             let (action_sender, action_receiver) =
@@ -2099,6 +2102,12 @@ impl Window {
                     Box::new(move || {
                         log::info!("Accessibility activated");
                         active_flag.store(true, SeqCst);
+                        // The whole tree where it can be drawn now, else the root (patch 0094). Drawn before the
+                        // refresh is queued, so the grafts' task it queues runs ahead of the refresh's frame.
+                        let answer = tree_now
+                            .as_ref()
+                            .and_then(a11y::activation::TreeOnActivation::get)
+                            .or_else(|| Some(initial_tree.clone()));
                         activation_sender
                             .try_send(())
                             .map_err(|error| anyhow!("{error}"))
@@ -2109,7 +2118,7 @@ impl Window {
                                 )
                             })
                             .log_err();
-                        Some(initial_tree.clone())
+                        answer
                     })
                 },
                 action: Box::new(move |request| {
@@ -4781,7 +4790,11 @@ impl Window {
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
 
-            if should_send_a11y_update {
+            // The activation's frame keeps its tree as the answer (patch 0094).
+            let tree_update = should_send_a11y_update
+                .then(|| self.a11y.route(tree_update))
+                .flatten();
+            if let Some(tree_update) = tree_update {
                 log::debug!(
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()

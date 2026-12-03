@@ -431,6 +431,11 @@ impl PlatformWindow for TestWindow {
         self.0.lock().a11y.tree_updates.push(tree_update);
     }
 
+    // `simulate_a11y_activation` asks unlocked (patch 0094).
+    fn a11y_draws_on_activation(&self) -> bool {
+        true
+    }
+
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
         let state = self.0.lock();
         state

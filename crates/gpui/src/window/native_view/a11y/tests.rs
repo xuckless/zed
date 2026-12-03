@@ -405,3 +405,27 @@ fn a_grafted_password_is_masked(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(values, vec!["\u{2022}".repeat(7)]);
 }
+
+/// A one-shot client reads the activation's answer and what follows before the next frame (patch 0094): the answer
+/// holds the graft node, and the grafted tree comes right after it, ahead of the activation's frame.
+#[crate::test]
+fn the_activation_answer_is_followed_by_the_graft(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx);
+    cx.update(|_, cx| {
+        host.read(cx)
+            .view
+            .clone()
+            .set_accessibility_tree(Some(page("Home")), cx)
+            .expect("a whole tree");
+    });
+    cx.run_until_parked();
+    cx.simulate_a11y_activation();
+    let view_id = cx.update(|_, cx| host.read(cx).view.0.id);
+    let trees: Vec<TreeId> = cx
+        .a11y_tree_updates()
+        .iter()
+        .map(|update| update.tree_id)
+        .take(2)
+        .collect();
+    assert_eq!(trees, vec![TreeId::ROOT, tree_id(view_id)]);
+}
