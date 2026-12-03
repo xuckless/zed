@@ -806,12 +806,20 @@ impl Platform for WindowsPlatform {
         &self,
         options: PathPromptOptions,
     ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths_filtered(options, Vec::new())
+    }
+
+    fn prompt_for_paths_filtered(
+        &self,
+        options: PathPromptOptions,
+        filters: Vec<PathFilter>,
+    ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
         let owner = self
             .find_current_active_window()
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_open_dialog(options, Some(window))
+            file_open_dialog(options, &filters, Some(window))
         })
     }
 
@@ -820,6 +828,15 @@ impl Platform for WindowsPlatform {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path_filtered(directory, suggested_name, Vec::new())
+    }
+
+    fn prompt_for_new_path_filtered(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        filters: Vec<PathFilter>,
+    ) -> Receiver<Result<Option<PathBuf>>> {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let owner = self
@@ -827,7 +844,7 @@ impl Platform for WindowsPlatform {
             .and_then(|hwnd| self.window_from_hwnd(hwnd))
             .map(|window| window.dialog_owner.clone());
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_save_dialog(directory, suggested_name, Some(window))
+            file_save_dialog(directory, suggested_name, &filters, Some(window))
         })
     }
 
@@ -1649,6 +1666,7 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
 
 fn file_open_dialog(
     options: PathPromptOptions,
+    filters: &[PathFilter],
     window: Option<HWND>,
 ) -> Result<Option<Vec<PathBuf>>> {
     let folder_dialog: IFileOpenDialog =
@@ -1660,6 +1678,10 @@ fn file_open_dialog(
     }
     if options.directories {
         dialog_options |= FOS_PICKFOLDERS;
+    }
+
+    if !filters.is_empty() && !options.directories {
+        set_file_types(&folder_dialog, filters)?;
     }
 
     unsafe {
@@ -1714,9 +1736,42 @@ fn read_accessibility_display_settings() -> AccessibilityDisplaySettings {
     accessibility_display::settings(animation, transparency)
 }
 
+/// The filters as the dialog's file types, the first preselected and its first extension the default (Windows filters
+/// by extension only: a filter without extensions is left out; none left, or no filters, is "All files"). With more
+/// than one left, their union comes first (`PathFilter::with_all_supported`), so the dialog opens on every type.
+fn set_file_types(dialog: &IFileDialog, filters: &[PathFilter]) -> Result<()> {
+    let with_extensions: Vec<PathFilter> = filters
+        .iter()
+        .filter(|filter| !filter.extensions.is_empty())
+        .cloned()
+        .collect();
+    let mut types: Vec<(HSTRING, HSTRING)> = PathFilter::with_all_supported(&with_extensions)
+        .iter()
+        .map(|filter| (HSTRING::from(filter.name.as_ref()), HSTRING::from(filter.globs().join(";"))))
+        .collect();
+    if types.is_empty() {
+        types.push((HSTRING::from("All files"), HSTRING::from("*.*")));
+    }
+    let specs: Vec<Common::COMDLG_FILTERSPEC> = types
+        .iter()
+        .map(|(name, spec)| Common::COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+    // SAFETY: every spec points into `types`, which outlives the call; the dialog copies the strings.
+    unsafe { dialog.SetFileTypes(&specs)? };
+    if let Some(extension) = filters.iter().find_map(|filter| filter.extensions.first()) {
+        // SAFETY: the HSTRING lives for the call; the dialog copies it.
+        unsafe { dialog.SetDefaultExtension(&HSTRING::from(extension.as_ref()))? };
+    }
+    Ok(())
+}
+
 fn file_save_dialog(
     directory: PathBuf,
     suggested_name: Option<String>,
+    filters: &[PathFilter],
     window: Option<HWND>,
 ) -> Result<Option<PathBuf>> {
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
@@ -1747,11 +1802,8 @@ fn file_save_dialog(
         };
     }
 
+    set_file_types(&dialog, filters)?;
     unsafe {
-        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-            pszName: windows::core::w!("All files"),
-            pszSpec: windows::core::w!("*.*"),
-        }])?;
         if let Err(error) = dialog.Show(window) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);
