@@ -64,6 +64,8 @@ pub(crate) struct IosPlatformState {
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
     /// Observes the keyboard's input mode (a hardware layout or software keyboard language) changing.
     keyboard_layout_observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    /// Makes each window's accessibility adapter (`set_a11y_host`); none until the app's platform installs one.
+    pub(super) a11y_host: RefCell<Option<super::A11yHostFactory>>,
 }
 
 impl Default for IosPlatform {
@@ -90,6 +92,7 @@ impl IosPlatform {
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
             keyboard_layout_observer: RefCell::new(None),
+            a11y_host: RefCell::new(None),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -121,6 +124,12 @@ impl IosPlatform {
         });
         state.display_task.replace(Some(task));
         Self(state)
+    }
+
+    /// Installs the accessibility adapter for windows opened afterwards: gpui_ios hands each one GPUI's AccessKit
+    /// tree and forwards its view's accessibility questions to it ([`super::A11yHost`]).
+    pub fn set_a11y_host(&self, factory: super::A11yHostFactory) {
+        *self.0.a11y_host.borrow_mut() = Some(factory);
     }
 
     fn root_view_controller(&self) -> Option<Retained<UIViewController>> {

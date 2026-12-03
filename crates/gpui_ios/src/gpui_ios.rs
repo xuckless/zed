@@ -8,7 +8,7 @@
 pub mod ios;
 
 #[cfg(target_os = "ios")]
-pub use ios::{IosPlatform, current_platform};
+pub use ios::{A11yHost, A11yHostFactory, A11yHostWindow, IosPlatform, current_platform};
 
 /// The foreground color used by the iOS status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

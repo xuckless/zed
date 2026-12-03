@@ -1,5 +1,6 @@
 //! UIKit-backed implementation details for the iOS GPUI platform.
 
+mod a11y_host;
 mod application;
 mod display;
 mod events;
@@ -51,6 +52,7 @@ impl<T> CallbackSlot<T> {
     }
 }
 
+pub use a11y_host::{A11yHost, A11yHostFactory, A11yHostWindow};
 pub(crate) use display::*;
 pub use platform::*;
 pub use window::set_status_bar_style;

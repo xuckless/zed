@@ -34,6 +34,15 @@ pub(super) struct NativeViews {
     background: Option<Rgba>,
 }
 
+impl NativeViews {
+    /// The clipping container of the view attached as `id`: what VoiceOver reads in the view's place (a11y.rs). It
+    /// is hidden while no frame paints the view, so VoiceOver skips it then.
+    pub(super) fn container(&self, id: NativeViewId) -> Option<Retained<UIView>> {
+        let attached = self.views.iter().find(|attached| attached.id == id)?;
+        Some(attached.container.clone())
+    }
+}
+
 struct AttachedView {
     id: NativeViewId,
     view: Retained<UIView>,

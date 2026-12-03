@@ -11,6 +11,7 @@
 
 use super::events::*;
 
+mod a11y;
 mod native_views;
 mod rotation;
 use super::keyboard::{KeyResponder, Press, PressPhase, Primary};
@@ -282,6 +283,26 @@ define_class!(
                 .with_window(|window| window.handle_scroll(recognizer));
         }
 
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            a11y::is_accessibility_element(self)
+        }
+
+        #[unsafe(method(accessibilityElements))]
+        fn accessibility_elements(&self) -> *mut NSArray<objc2::runtime::NSObject> {
+            a11y::accessibility_elements(self)
+        }
+
+        #[unsafe(method(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: CGPoint) -> *mut AnyObject {
+            a11y::hit_test(self, point)
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            a11y::did_move_to_window(self);
+        }
+
         #[unsafe(method(handleBackGesture:))]
         fn handle_back_gesture(&self, recognizer: &UIScreenEdgePanGestureRecognizer) {
             self.ivars()
@@ -394,6 +415,8 @@ pub(crate) struct IosWindowState {
     native_views: RefCell<native_views::NativeViews>,
     /// Whether UIKit is turning the window (`viewWillTransitionToSize:…` to its completion).
     rotation: Cell<Rotation>,
+    /// The accessibility host GPUI's view forwards to (a11y.rs).
+    a11y: RefCell<a11y::WindowA11y>,
 }
 
 impl IosWindow {
@@ -566,6 +589,7 @@ impl IosWindow {
             renderer: Mutex::new(renderer),
             native_views: RefCell::default(),
             rotation: Cell::new(Rotation::Settled),
+            a11y: RefCell::new(a11y::WindowA11y::new(platform.a11y_host.borrow().clone())),
         };
 
         Ok(Self {
@@ -1472,6 +1496,18 @@ impl PlatformWindow for IosWindow {
             Haptic::WarningNotification => notification(UINotificationFeedbackType::Warning),
             Haptic::ErrorNotification => notification(UINotificationFeedbackType::Error),
         }
+    }
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        self.state.a11y_init(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
+        self.state.a11y_tree_update(tree_update);
+    }
+
+    fn a11y_native_views(&self, nodes: &[gpui::NativeViewA11yNode]) {
+        self.state.a11y_native_views(nodes);
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
