@@ -2142,6 +2142,9 @@ impl Window {
                     })
                 },
             });
+            // The adapter's root window bounds, which `bounds_changed` keeps current (as
+            // accesskit_winit does on every move and resize).
+            platform_window.a11y_update_window_bounds();
 
             // A11y can be activated at any time, and so we cannot compute a
             // correct `TreeUpdate` on-demand. When this happens, we return a
@@ -3508,6 +3511,7 @@ impl Window {
         }
         self.viewport_size = self.platform_window.content_size();
         self.last_window_bounds = self.platform_window.window_bounds();
+        self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_entry(self);
         self.mouse_position = self.platform_window.mouse_position();
 

@@ -2326,7 +2326,23 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn a11y_update_window_bounds(&self) {
-        // Wayland doesn't expose window position, so this is a no-op
+        // Wayland hides the window's position, so the window sits at the origin, as
+        // accesskit_winit's Wayland adapter has it (`outer_position().unwrap_or_default()`).
+        // The size gives the root node its extents. Nodes are laid out from the surface's
+        // origin, client decorations included, so the surface is both the outer and the inner
+        // rect.
+        let mut state = self.borrow_mut();
+        let size = state.bounds.size;
+        let scale = state.scale;
+        let surface = accesskit::Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: (f32::from(size.width) * scale) as f64,
+            y1: (f32::from(size.height) * scale) as f64,
+        };
+        if let Some(adapter) = state.accesskit_adapter.as_mut() {
+            adapter.set_root_window_bounds(surface, surface);
+        }
     }
 }
 
