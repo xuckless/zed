@@ -277,6 +277,9 @@ fn node_to_json(
     if node.is_modal() {
         aria.insert("modal".into(), json!(true));
     }
+    if let Some(tree_id) = node.tree_id() {
+        aria.insert("tree_id".into(), json!(tree_id.0.to_string()));
+    }
     if node.clips_children() {
         aria.insert("clips_children".into(), json!(true));
     }

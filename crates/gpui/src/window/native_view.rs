@@ -6,6 +6,9 @@ use crate::{
     Style, Styled, Window, div,
 };
 use anyhow::{Context as _, Result};
+
+mod a11y;
+pub use a11y::{InvalidGraft, NativeViewA11yNode};
 use gpui_util::collections::FxHashSet;
 use std::{
     any::{Any, TypeId},
@@ -116,6 +119,8 @@ pub(crate) struct NativeViewState {
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
     reserved_actions: RefCell<FxHashSet<TypeId>>,
+    /// Its placeholder node and grafted tree (native_view/a11y.rs).
+    a11y: RefCell<a11y::NativeViewA11y>,
     _attachment: Box<dyn Any>,
 }
 
@@ -165,6 +170,7 @@ impl NativeView {
             background: Cell::new(Hsla::transparent_black()),
             shown_hitbox: Cell::new(None),
             reserved_actions: RefCell::default(),
+            a11y: RefCell::default(),
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
@@ -253,12 +259,21 @@ impl Element for NativeViewElement {
     /// `None` in a window other than the one the view is attached to.
     type PrepaintState = Option<Hitbox>;
 
+    // The id makes the element the view's placeholder node in the accessibility tree (native_view/a11y.rs).
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(ElementId::NamedInteger("native-view".into(), self.0.0.id.0))
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn a11y_role(&self) -> Option<accesskit::Role> {
+        Some(self.0.0.a11y_role())
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        self.0.0.write_a11y_info(node);
     }
 
     fn request_layout(
@@ -276,7 +291,7 @@ impl Element for NativeViewElement {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
@@ -309,6 +324,7 @@ impl Element for NativeViewElement {
         if shows_view {
             state.shown_hitbox.set(Some(hitbox.id));
         }
+        state.prepaint_a11y(id, shows_view, window);
         Some(hitbox)
     }
 

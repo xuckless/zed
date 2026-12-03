@@ -1600,6 +1600,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Inform the adapter of updated window bounds.
     fn a11y_update_window_bounds(&self) {}
 
+    /// Tells the adapter which nodes of the tree update that follows are native views' placeholders, so it can
+    /// stitch each platform view in there (Android `addChild`, iOS `accessibilityElements`, web `aria-owns`).
+    /// Sent with every tree update.
+    fn a11y_native_views(&self, _nodes: &[crate::NativeViewA11yNode]) {}
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         None

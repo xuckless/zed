@@ -82,7 +82,7 @@ mod prompts;
 pub use a11y::A11ySubtreeBuilder;
 pub use a11y::announce::{Assertiveness, LIVE_MESSAGE_DURATION};
 use native_view::NativeViewState;
-pub use native_view::{NativeView, NativeViewId};
+pub use native_view::{InvalidGraft, NativeView, NativeViewA11yNode, NativeViewId};
 mod native_view_input;
 pub mod native_view_placement;
 use native_view_input::Occlusion;
@@ -4779,7 +4779,10 @@ impl Window {
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
                 );
+                self.platform_window
+                    .a11y_native_views(&self.a11y.native_view_nodes);
                 self.platform_window.a11y_tree_update(tree_update);
+                self.send_native_view_trees();
             }
         }
     }
@@ -8464,6 +8467,9 @@ impl Window {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        if self.route_a11y_action_to_native_view(&request, cx) {
+            return;
+        }
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {

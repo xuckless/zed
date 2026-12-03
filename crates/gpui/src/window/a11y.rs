@@ -153,6 +153,13 @@ pub(crate) struct A11y {
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// This frame's scroll containers, for the scroll actions ([`scroll`]).
     pub(crate) scroll_containers: FxHashMap<NodeId, scroll::ScrollContainer>,
+    /// This frame's native-view placeholders for the platform to stitch its views in at (window/native_view/a11y.rs).
+    pub(crate) native_view_nodes: Vec<crate::NativeViewA11yNode>,
+    /// This frame's graft nodes: each placeholder whose view's own tree is grafted there, and its view.
+    pub(crate) native_view_grafts: Vec<(NodeId, crate::NativeViewId)>,
+    /// The grafted trees the adapter holds: sent since its tree was last new. Cleared whenever a frame's tree is not
+    /// sent, so every graft goes out again with the next one.
+    pub(crate) grafts_sent: FxHashSet<accesskit::TreeId>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -184,6 +191,9 @@ impl A11y {
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             scroll_containers: FxHashMap::default(),
+            native_view_nodes: Vec::new(),
+            native_view_grafts: Vec::new(),
+            grafts_sent: FxHashSet::default(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -219,6 +229,10 @@ impl A11y {
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
         self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        if !self.active_this_frame {
+            // No tree goes out: the adapter's tree, if any, is gone or stale by the next one.
+            self.grafts_sent.clear();
+        }
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -285,6 +299,8 @@ impl A11y {
         self.node_bounds.clear();
         self.action_listeners.clear();
         self.scroll_containers.clear();
+        self.native_view_nodes.clear();
+        self.native_view_grafts.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
@@ -477,6 +493,10 @@ impl A11yNodeBuilder {
         }
         self.all_nodes.push((id, node));
         true
+    }
+
+    pub(crate) fn current_node_id(&self) -> Option<NodeId> {
+        self.ids_stack.last().copied()
     }
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {

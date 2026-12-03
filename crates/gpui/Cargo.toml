@@ -171,6 +171,7 @@ windows = { workspace = true, features = [
 
 
 [dev-dependencies]
+accesskit_consumer = "0.38"
 backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true
