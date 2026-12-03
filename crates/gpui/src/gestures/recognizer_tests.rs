@@ -1023,6 +1023,88 @@ fn flutter_recognizer_tests_pass(cx: &mut TestAppContext) {
             until_ms: 0,
             expected: &[(0, Tap(1))],
         },
+        // Not Flutter tests: Flutter's arena with the pan in the place of a
+        // PanGestureRecognizer (monodrag.dart: it accepts past
+        // `computePanSlop`, kPanSlop), and a VerticalDragGestureRecognizer
+        // (past `computeHitSlop` along y) as the competing drag. On a move both
+        // accept, the deeper recognizer (the competing drag) wins.
+        Row {
+            // 25 px down is past the touch slop but not the 36 px pan slop.
+            name: "TapAndPanGestureRecognizer beats PanGestureRecognizer once both pass kPanSlop",
+            tuning: flutter,
+            claim: Claim::Compete(TouchDragKind::Pan),
+            container: Container::None,
+            targets: &[],
+            trace: &[
+                touch(0, 5, Started, 10., 10.),
+                touch(10, 5, Moved, 10., 35.),
+                touch(20, 5, Moved, 10., 50.),
+                touch(30, 5, Ended, 10., 50.),
+            ],
+            until_ms: 30,
+            expected: &[
+                (20, TouchDrag(Started, 10., 50.)),
+                (30, TouchDrag(Ended, 10., 50.)),
+            ],
+        },
+        Row {
+            // A vertical slider outside a list: 20 px down wins it before
+            // the pan's kPanSlop.
+            name: "A vertical drag beats PanGestureRecognizer past the hit slop along y",
+            tuning: flutter,
+            claim: Claim::Compete(TouchDragKind::Vertical),
+            container: Container::None,
+            targets: &[],
+            trace: &[
+                touch(0, 5, Started, 10., 10.),
+                touch(10, 5, Moved, 12., 30.),
+                touch(20, 5, Ended, 12., 30.),
+            ],
+            until_ms: 20,
+            expected: &[
+                (10, TouchDrag(Started, 12., 30.)),
+                (20, TouchDrag(Ended, 12., 30.)),
+            ],
+        },
+        Row {
+            // A vertical slider in a vertical list: both are vertical drags.
+            name: "A vertical drag beats a vertical container's VerticalDragGestureRecognizer",
+            tuning: flutter,
+            claim: Claim::Compete(TouchDragKind::Vertical),
+            container: Container::Scrolls(Axis::Vertical),
+            targets: &[],
+            trace: &[
+                touch(0, 5, Started, 10., 10.),
+                touch(10, 5, Moved, 12., 30.),
+                touch(20, 5, Moved, 12., 60.),
+                touch(30, 5, Ended, 12., 60.),
+            ],
+            until_ms: 30,
+            expected: &[
+                (10, TouchDrag(Started, 12., 30.)),
+                (20, TouchDrag(Moved, 12., 60.)),
+                (30, TouchDrag(Ended, 12., 60.)),
+            ],
+        },
+        Row {
+            // 30 px sideways is no vertical drag; the pan takes 40 px.
+            name: "A vertical drag loses a horizontal move to PanGestureRecognizer",
+            tuning: flutter,
+            claim: Claim::Compete(TouchDragKind::Vertical),
+            container: Container::None,
+            targets: &[],
+            trace: &[
+                touch(0, 5, Started, 10., 10.),
+                touch(10, 5, Moved, 40., 12.),
+                touch(20, 5, Moved, 50., 12.),
+                touch(30, 5, Ended, 50., 12.),
+            ],
+            until_ms: 30,
+            expected: &[
+                (20, Scroll(Started, 40., 0.)),
+                (30, Scroll(Ended, 0., 0.)),
+            ],
+        },
         // Not Flutter tests: monodrag.dart's `_hasSufficientGlobalDistanceToAccept`.
         // In a container scrolling on one axis the pan, as Flutter's
         // VerticalDragGestureRecognizer, accepts only on that axis' travel.
@@ -1154,7 +1236,8 @@ fn flutter_recognizer_tests_pass(cx: &mut TestAppContext) {
             ],
         },
         Row {
-            // 19 px away but only 15 px along x: the pan takes it first.
+            // 19 px away, then 43, but only 15 px along x: the pan takes it
+            // past kPanSlop, first.
             name: "The pan takes a diagonal move before the horizontal drag's slop",
             tuning: flutter,
             claim: Claim::LongPressAndCompete(TouchDragKind::Horizontal),
@@ -1163,12 +1246,13 @@ fn flutter_recognizer_tests_pass(cx: &mut TestAppContext) {
             trace: &[
                 touch(0, 5, Started, 10., 10.),
                 touch(10, 5, Moved, 25., 22.),
-                touch(20, 5, Ended, 25., 22.),
+                touch(20, 5, Moved, 25., 50.),
+                touch(30, 5, Ended, 25., 50.),
             ],
-            until_ms: 20,
+            until_ms: 30,
             expected: &[
-                (10, Scroll(Started, 15., 0.)),
-                (20, Scroll(Ended, 0., 0.)),
+                (20, Scroll(Started, 0., 40.)),
+                (30, Scroll(Ended, 0., 0.)),
             ],
         },
         Row {

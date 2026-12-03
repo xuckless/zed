@@ -360,12 +360,15 @@ pub enum TouchDragStart {
 
 /// The drag an element competes for, and so what the touch must travel for it
 /// to win: Flutter's `TapAndHorizontalDragGestureRecognizer` (a text field on
-/// mobile) or `TapAndPanGestureRecognizer` (on desktop). A new kind gets one
-/// arm in each `match` of [`TouchDragKind`]'s methods.
+/// mobile), `VerticalDragGestureRecognizer` (a vertical slider) or
+/// `TapAndPanGestureRecognizer` (on desktop). A new kind gets one arm in each
+/// `match` of [`TouchDragKind`]'s methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchDragKind {
     /// Wins when the horizontal travel passes the hit slop.
     Horizontal,
+    /// Wins when the vertical travel passes the hit slop.
+    Vertical,
     /// Wins when the travel on any axis passes the pan slop.
     Pan,
 }
@@ -373,8 +376,9 @@ pub enum TouchDragKind {
 // Ported from flutter/flutter packages/flutter/lib/src/gestures/tap_and_drag.dart @ 3.50.1
 // (ae9b586f34a8443573f82ef57c3bf914a908cbf7) (BaseTapAndDragGestureRecognizer._checkDrag;
 // TapAndHorizontalDragGestureRecognizer's and TapAndPanGestureRecognizer's _getDeltaForDetails,
-// _getPrimaryValueFromOffset and _hasSufficientGlobalDistanceToAccept). Copyright 2014 The Flutter Authors.
-// BSD-3-Clause, see third_party/flutter/LICENSE.
+// _getPrimaryValueFromOffset and _hasSufficientGlobalDistanceToAccept), and from monodrag.dart @ 3.50.1
+// (VerticalDragGestureRecognizer's). Copyright 2014 The Flutter Authors. BSD-3-Clause, see
+// third_party/flutter/LICENSE.
 impl TouchDragKind {
     /// What one move of `delta` adds to `_globalDistanceMoved`:
     /// `_getDeltaForDetails(delta).distance * (_getPrimaryValueFromOffset(delta) ?? 1).sign`.
@@ -382,6 +386,8 @@ impl TouchDragKind {
         match self {
             // Offset(delta.dx, 0.0), signed by dx: the horizontal travel.
             TouchDragKind::Horizontal => f32::from(delta.x),
+            // Offset(0.0, delta.dy), signed by dy: the vertical travel.
+            TouchDragKind::Vertical => f32::from(delta.y),
             // The whole delta, unsigned.
             TouchDragKind::Pan => delta.magnitude() as f32,
         }
@@ -394,7 +400,7 @@ impl TouchDragKind {
         slops: Slops,
     ) -> bool {
         let slop = match self {
-            TouchDragKind::Horizontal => slops.hit,
+            TouchDragKind::Horizontal | TouchDragKind::Vertical => slops.hit,
             TouchDragKind::Pan => slops.pan,
         };
         global_distance_moved.abs() > f32::from(slop)
@@ -407,7 +413,8 @@ impl TouchDragKind {
 /// dispatched (`Window::scroll_container_under_touch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanAxes {
-    /// No scroll container: the pan accepts in any direction.
+    /// No scroll container: the pan accepts in any direction, as Flutter's
+    /// `PanGestureRecognizer` would.
     NoContainer,
     /// Only containers scrolling on this axis: Flutter's
     /// `VerticalDragGestureRecognizer` or `HorizontalDragGestureRecognizer`.
@@ -438,20 +445,36 @@ impl PanAxes {
     }
 
     /// The axis the pan locks to once `accumulated` (the travel since the
-    /// touch started) passes `touch_slop`; `None` while it has not. One axis:
-    /// monodrag.dart's `_hasSufficientGlobalDistanceToAccept`, the travel
-    /// along that axis past the hit slop. Otherwise any direction, locked to
-    /// the dominant axis.
-    fn accepts(self, accumulated: Point<Pixels>, touch_slop: Pixels) -> Option<Axis> {
+    /// touch started) is enough; `None` while it is not. monodrag.dart's
+    /// `_hasSufficientGlobalDistanceToAccept`: one axis, the travel along it
+    /// past the hit slop (`VerticalDragGestureRecognizer`,
+    /// `HorizontalDragGestureRecognizer`); otherwise the travel in any
+    /// direction, locked to the dominant axis (`PanGestureRecognizer`).
+    ///
+    /// Flutter's arena decides when that pan wins: past kPanSlop while a
+    /// drag still competes with it (`drag_competes`; on the move both accept,
+    /// the deeper drag wins), and past the hit slop when nothing does, since
+    /// the tap and long press leave the arena there and a lone member wins
+    /// (drag_test.dart's "Should recognize pan").
+    fn accepts(
+        self,
+        accumulated: Point<Pixels>,
+        slops: Slops,
+        drag_competes: bool,
+    ) -> Option<Axis> {
+        let any_direction = match drag_competes {
+            true => slops.pan,
+            false => slops.hit,
+        };
         match self {
             PanAxes::One(axis @ Axis::Vertical) => {
-                (accumulated.y.abs() > touch_slop).then_some(axis)
+                (accumulated.y.abs() > slops.hit).then_some(axis)
             }
             PanAxes::One(axis @ Axis::Horizontal) => {
-                (accumulated.x.abs() > touch_slop).then_some(axis)
+                (accumulated.x.abs() > slops.hit).then_some(axis)
             }
             PanAxes::NoContainer | PanAxes::Both => (accumulated.magnitude()
-                > f64::from(touch_slop))
+                > f64::from(any_direction))
             .then(|| dominant_axis(accumulated)),
         }
     }
@@ -909,7 +932,12 @@ impl TouchGestureRecognizer {
                     // A competing drag sees the move before the pan does, as
                     // the deeper recognizer's route runs first in Flutter: on
                     // a move both accept, the drag wins.
-                    let pan_axis = pan_axes.accepts(accumulated, self.tuning.touch_slop);
+                    let slops = slops(touch.device, Some(self.tuning.touch_slop));
+                    let drag_competes = match touch_drag {
+                        TouchDragOffer::Competing { .. } => true,
+                        TouchDragOffer::NotOffered | TouchDragOffer::Offered => false,
+                    };
+                    let pan_axis = pan_axes.accepts(accumulated, slops, drag_competes);
                     let drag_won = match &mut touch_drag {
                         TouchDragOffer::Competing {
                             kind,
@@ -918,7 +946,7 @@ impl TouchGestureRecognizer {
                             *global_distance_moved += kind.global_distance_moved(moved);
                             kind.has_sufficient_global_distance_to_accept(
                                 *global_distance_moved,
-                                slops(touch.device, Some(self.tuning.touch_slop)),
+                                slops,
                             )
                             .then_some(*kind)
                         }
