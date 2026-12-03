@@ -103,6 +103,7 @@ use crate::*;
 pub(crate) mod announce;
 mod aria_sets;
 pub(crate) mod password;
+mod set_value;
 pub use password::PASSWORD_MASKING_CHARACTER;
 pub(crate) mod debug;
 pub(crate) mod scroll;
@@ -406,6 +407,8 @@ pub(crate) struct A11yNodeBuilder {
     seen_ids: FxHashSet<NodeId>,
     /// Each node's parent this frame, for `ScrollIntoView` to find the scroll containers around a node.
     parents: FxHashMap<NodeId, NodeId>,
+    /// Each node's numeric value this frame, for a `SetValue` to step from (set_value.rs).
+    numeric_values: FxHashMap<NodeId, f64>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -426,6 +429,7 @@ impl A11yNodeBuilder {
             all_nodes: Vec::new(),
             seen_ids: FxHashSet::default(),
             parents: FxHashMap::default(),
+            numeric_values: FxHashMap::default(),
             focus: None,
             active_descendant: None,
             #[cfg(debug_assertions)]
@@ -455,9 +459,10 @@ impl A11yNodeBuilder {
     }
 
     /// What every node added this frame, pushed or a leaf, goes through once: the frame's records of it (its parent
-    /// here) and what GPUI fills in (its set size). To record more of a node, add a line.
+    /// here, its numeric value) and what GPUI fills in (its set size). To record more of a node, add a line.
     fn on_add(&mut self, id: NodeId, node: &mut accesskit::Node) {
         self.lift_set_size(node);
+        self.note_numeric_value(id, node);
         if let Some(parent) = self.ids_stack.last() {
             self.parents.insert(id, *parent);
         }
@@ -524,6 +529,7 @@ impl A11yNodeBuilder {
         self.nodes_stack.clear();
         self.seen_ids.clear();
         self.parents.clear();
+        self.numeric_values.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);

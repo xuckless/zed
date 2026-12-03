@@ -8495,6 +8495,11 @@ impl Window {
             }
         }
 
+        // A SetValue no listener took is one step toward the value (window/a11y/set_value.rs).
+        if let Some(step) = self.set_value_as_step(&request) {
+            return self.handle_a11y_action(step, cx);
+        }
+
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
