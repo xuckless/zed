@@ -2249,6 +2249,7 @@ impl Element for Div {
         };
 
         let overscroll_position = self.interactivity.overscroll_position.clone();
+        let scroll_cell = self.interactivity.scroll_offset.clone();
         let child_layout_ids = &request_layout.child_layout_ids;
         self.interactivity.prepaint(
             global_id,
@@ -2308,6 +2309,12 @@ impl Element for Div {
                             }
                         }
                     });
+                    // A scroll container reveals what a descendant asked for (reveal.rs).
+                    if let Some(cell) = &scroll_cell {
+                        let max = super::reveal::scroll_max(content_size, bounds, style, window);
+                        *cell.borrow_mut() =
+                            super::reveal::take_reveal(bounds, scroll_offset, max, window);
+                    }
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
                         listener(children_bounds, window, cx);
@@ -2976,6 +2983,11 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            // Scroll chaining (reveal.rs) runs after the element's own
+                                            // scroll listeners, so they hear a scroll it takes.
+                                            let chain = self.scroll_offset.is_some().then(|| {
+                                                super::reveal::paint_scroll_chain(hitbox, window)
+                                            });
                                             self.paint_mouse_listeners(
                                                 global_id,
                                                 hitbox,
@@ -2984,7 +2996,9 @@ impl Interactivity {
                                                 window,
                                                 cx,
                                             );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
+                                            self.paint_scroll_listener(
+                                                hitbox, &style, chain, window, cx,
+                                            );
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
@@ -3813,10 +3827,11 @@ impl Interactivity {
         &self,
         hitbox: &Hitbox,
         style: &Style,
+        chain: Option<super::reveal::ScrollTaken>,
         window: &mut Window,
         _cx: &mut App,
     ) {
-        if let Some(scroll_offset) = self.scroll_offset.clone() {
+        if let (Some(scroll_offset), Some(taken)) = (self.scroll_offset.clone(), chain) {
             let ongoing_scroll = self.ongoing_scroll.clone();
             let overscroll_position = self.overscroll_position.clone();
             let overscroll = self.overscroll;
@@ -3826,6 +3841,8 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            // Its scroll range, for chaining (reveal.rs).
+            let max = super::reveal::scroll_max(self.content_size, hitbox.bounds, style, window);
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3945,6 +3962,15 @@ impl Interactivity {
                     if *scroll_offset != old_scroll_offset {
                         cx.notify(current_view);
                     }
+                    // Scroll chaining (reveal.rs): the innermost view that moved within its range on the
+                    // scroll's main axis takes it; one at its edge (or only overscrolling) leaves it to the views
+                    // around it.
+                    taken.set(super::reveal::moved_within(
+                        event.delta.pixel_delta(line_height),
+                        old_scroll_offset,
+                        *scroll_offset,
+                        max,
+                    ));
                 }
             });
         }
