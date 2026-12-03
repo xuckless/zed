@@ -84,7 +84,9 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    // Opaque quads from here on are drawn in their batches, not by the prepass: a backdrop captures the frame
+    // there, and must not see a quad painted over it (patch 0151).
+    opaque_cut: u32,
 }
 
 struct GammaParams {
@@ -574,7 +576,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (is_opaque_rectangle(quad)) {
+    if (is_opaque_rectangle(quad) && instance_id < globals.opaque_cut) {
         out.position = CULLED_POSITION;
         return out;
     }
@@ -974,7 +976,7 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let quad = load_quad(quad_id);
 
     var out = OpaqueQuadVarying();
-    if (!is_opaque_rectangle(quad)) {
+    if (!is_opaque_rectangle(quad) || quad_id >= globals.opaque_cut) {
         out.position = CULLED_POSITION;
         return out;
     }

@@ -2291,6 +2291,13 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }
 
+    fn gpu_tier(&self) -> gpui::GpuTier {
+        self.borrow()
+            .renderer
+            .as_ref()
+            .map_or(gpui::GpuTier::None, |renderer| renderer.gpu_tier())
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {

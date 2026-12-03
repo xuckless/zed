@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod backdrop;
 mod native_view_hole;
 pub use native_view_hole::{NativeViewSupport, NativeViewsUnsupported};
 
@@ -72,7 +73,8 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    /// Where the opaque prepass stops (`backdrop::FramePlan::opaque_cut`).
+    opaque_cut: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -180,6 +182,16 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     /// Only for a scene that paints native views.
     native_view_holes: Option<InstanceBinding>,
+    /// Only for a scene that paints backdrops.
+    backdrops: Option<InstanceBinding>,
+}
+
+/// The texture a frame is drawn into. A backdrop copies from it when `copyable`; otherwise the frame is drawn off
+/// screen and blitted onto it.
+struct RenderTarget<'a> {
+    texture: &'a wgpu::Texture,
+    view: &'a wgpu::TextureView,
+    copyable: bool,
 }
 
 struct WgpuBindGroupLayouts {
@@ -242,6 +254,8 @@ struct WgpuRendererCore {
     /// [`WgpuRenderer::set_native_view_hole_inset`]. A new core (device recovery) starts at
     /// none; the platform sets it again each frame.
     native_view_hole_inset: ScaledPixels,
+    /// Draws backdrop materials (patch 0151).
+    backdrops: backdrop::BackdropRenderer,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -490,7 +504,10 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Backdrop materials copy from the frame where the surface allows it, and draw frames off screen
+            // where it doesn't (patch 0151).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1144,6 +1161,15 @@ impl WgpuRenderer {
 
     /// Returns `None` once GPU resources have been released by `destroy` or a pending
     /// device recovery.
+    /// What this renderer draws of a backdrop material: everything on Vulkan, Metal, Direct3D 12 and WebGPU, blur
+    /// on GL, WebGL2 and software adapters.
+    pub fn gpu_tier(&self) -> gpui::GpuTier {
+        self.core()
+            .map_or(gpui::GpuTier::None, |core| {
+                gpu_tier(core.adapter_info.device_type, core.adapter_info.backend)
+            })
+    }
+
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1242,7 +1268,15 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
+        let target = RenderTarget {
+            texture: &frame.texture,
+            view: &frame_view,
+            copyable: self
+                .surface_config
+                .usage
+                .contains(wgpu::TextureUsages::COPY_SRC),
+        };
+        if let Err(error) = core.render_frame(scene, target, size, wgpu::Color::TRANSPARENT) {
             log::error!("{error:#}");
             return false;
         }
@@ -1383,6 +1417,7 @@ impl WgpuRendererCore {
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             native_view_hole_inset: ScaledPixels(0.),
+            backdrops: backdrop::BackdropRenderer::default(),
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1428,7 +1463,7 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
-        target_view: &wgpu::TextureView,
+        target: RenderTarget<'_>,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
@@ -1458,7 +1493,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color)
+        self.record_frame(scene, target, size, clear_color)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1468,7 +1503,7 @@ impl WgpuRendererCore {
     fn record_frame(
         &mut self,
         scene: &Scene,
-        frame_view: &wgpu::TextureView,
+        target: RenderTarget<'_>,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
@@ -1488,14 +1523,30 @@ impl WgpuRendererCore {
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
+        let premultiplied_alpha = self.resources().pipelines.premultiplied_alpha;
+        let plan = self.backdrops.prepare(
+            &backdrop::Shared {
+                device: &self.resources.device,
+                queue: &self.resources.queue,
+                globals_layout: &self.resources.bind_group_layouts.globals,
+                instances_layout: &self.resources.bind_group_layouts.instances,
+                uses_texture_instance_data: self.uses_texture_instance_data,
+                format: target.texture.format(),
+                premultiplied_alpha,
+            },
+            scene,
+            size,
+            target.copyable,
+            clear_color,
+        );
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
             quad_count: scene.quads.len() as u32,
-            premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            premultiplied_alpha: premultiplied_alpha as u32,
+            opaque_cut: plan.opaque_cut,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1521,28 +1572,15 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        // A frame whose backdrops capture from a surface that can't be copied is drawn off screen.
+        let frame_view = self.backdrops.indirect_view().unwrap_or(target.view);
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+            let mut pass = begin_frame_pass(
+                &mut encoder,
+                frame_view,
+                depth_view,
+                wgpu::LoadOp::Clear(clear_color),
+            );
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
             self.draw_instances(
@@ -1556,6 +1594,7 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
+            let mut backdrop_step = 0;
             for batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
@@ -1654,14 +1693,41 @@ impl WgpuRendererCore {
                             self.draw_instances(holes, pipeline, instance_range(range), &mut pass);
                         }
                     }
-                    // The window reports no GPU tier, so the scene draws every backdrop as its fallback quad and
-                    // holds none for this renderer.
-                    PrimitiveBatch::Backdrops(_) => {}
+                    // A backdrop reads what was drawn before it: the pass ends there for its capture and
+                    // resumes. Nothing drawn after it is behind a prepass quad (the prepass stopped at the first
+                    // capture), so the resumed pass starts its depth over.
+                    PrimitiveBatch::Backdrops(range) => {
+                        let step = backdrop_step;
+                        backdrop_step += 1;
+                        if self.backdrops.captures(step) {
+                            drop(pass);
+                            self.backdrops.capture(&mut encoder, step, target.texture);
+                            pass = begin_frame_pass(
+                                &mut encoder,
+                                frame_view,
+                                depth_view,
+                                wgpu::LoadOp::Load,
+                            );
+                            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                            pass.set_viewport(
+                                0.0,
+                                0.0,
+                                viewport_width,
+                                viewport_height,
+                                minimum_depth,
+                                maximum_depth,
+                            );
+                        }
+                        if let Some(instances) = &instance_bindings.backdrops {
+                            self.backdrops.draw(&mut pass, step, instances, instance_range(range));
+                        }
+                    }
                     // Kinds newer than this renderer draw nothing.
                     _ => {}
                 }
             }
         }
+        self.backdrops.blit(&mut encoder, target.view);
 
         let submission = self
             .resources()
@@ -1749,6 +1815,15 @@ impl WgpuRendererCore {
                     "native_view_holes_bind_group",
                     instance_offset,
                     &native_view_hole::holes(&scene.native_views, self.native_view_hole_inset),
+                )?)
+            },
+            backdrops: if scene.backdrops.is_empty() {
+                None
+            } else {
+                Some(self.write_instance_binding(
+                    "backdrops_bind_group",
+                    instance_offset,
+                    &scene.backdrops,
                 )?)
             },
         })
@@ -2399,6 +2474,9 @@ pub struct WgpuHeadlessRenderer {
     core: WgpuRendererCore,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
+    /// Whether backdrops copy from the render target, as from a copyable surface. Tests clear it to draw the
+    /// frames off screen, as on a surface that can't be copied.
+    copyable: bool,
 }
 
 #[cfg(all(
@@ -2424,6 +2502,7 @@ impl WgpuHeadlessRenderer {
             core,
             render_target: None,
             observed_error_generation,
+            copyable: true,
         })
     }
 
@@ -2493,14 +2572,17 @@ impl WgpuHeadlessRenderer {
             wgpu::CompositeAlphaMode::Opaque,
             scene.native_views_attached,
         );
-        let view = self
+        let render_target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let target = RenderTarget {
+            texture: &render_target.texture,
+            view: &render_target.view,
+            copyable: self.copyable,
+        };
         self.core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
+            .render_frame(scene, target, size, wgpu::Color::BLACK)?;
         Ok(())
     }
 
@@ -2639,6 +2721,53 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
+/// Begins the frame's render pass: cleared for the first, loading what was drawn for one resumed after a backdrop's
+/// capture. Depth is never kept between passes (see the `Backdrops` arm of `record_frame`).
+fn begin_frame_pass<'encoder>(
+    encoder: &'encoder mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'encoder> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("main_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
+}
+
+/// An adapter's GPU tier. One row per backend; a software adapter draws blur whatever its backend.
+fn gpu_tier(device_type: wgpu::DeviceType, backend: wgpu::Backend) -> gpui::GpuTier {
+    match (device_type, backend) {
+        (wgpu::DeviceType::Cpu, _) => gpui::GpuTier::Low,
+        (_, wgpu::Backend::Gl) => gpui::GpuTier::Low,
+        (_, wgpu::Backend::Noop) => gpui::GpuTier::None,
+        (
+            _,
+            wgpu::Backend::Vulkan
+            | wgpu::Backend::Metal
+            | wgpu::Backend::Dx12
+            | wgpu::Backend::BrowserWebGpu,
+        ) => gpui::GpuTier::High,
+    }
+}
+
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
@@ -2700,6 +2829,7 @@ impl RenderingParameters {
 mod tests {
     use super::*;
 
+    mod backdrop;
     mod native_view_hole;
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,

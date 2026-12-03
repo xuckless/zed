@@ -739,13 +739,10 @@ impl WgpuContext {
     }
 
     fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
-        if adapter.get_info().backend != wgpu::Backend::Gl {
-            return false;
-        }
-        !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE)
+        texture_instance_data(
+            adapter.get_info().backend,
+            adapter.get_downlevel_capabilities().flags,
+        )
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -785,9 +782,52 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+/// Whether instance data travels in a texture instead of storage buffers. GL needs storage in both stages, and
+/// binding sizes that aren't a multiple of 16 bytes: `PathTile` is 56 bytes, so without
+/// `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED` (ANGLE on SwiftShader, the Android emulator's GLES) the `path_tiles`
+/// pipeline fails validation and paths don't draw. Every other backend has both.
+fn texture_instance_data(backend: wgpu::Backend, flags: wgpu::DownlevelFlags) -> bool {
+    let storage = wgpu::DownlevelFlags::VERTEX_STORAGE
+        | wgpu::DownlevelFlags::FRAGMENT_STORAGE
+        | wgpu::DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED;
+    backend == wgpu::Backend::Gl && !flags.contains(storage)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceErrorState, parse_pci_id};
+    use super::{DeviceErrorState, parse_pci_id, texture_instance_data};
+    use wgpu::{Backend, DownlevelFlags};
+
+    #[test]
+    fn instance_data_transport() {
+        let storage = DownlevelFlags::VERTEX_STORAGE | DownlevelFlags::FRAGMENT_STORAGE;
+        let unaligned = DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED;
+        // (name, backend, downlevel flags, texture transport). One row per flag GL needs, plus another backend.
+        let rows = [
+            (
+                "GL with storage and unaligned bindings",
+                Backend::Gl,
+                storage | unaligned,
+                false,
+            ),
+            ("GL without storage (WebGL2)", Backend::Gl, unaligned, true),
+            (
+                "GL without unaligned bindings (the emulator's GLES 3.1)",
+                Backend::Gl,
+                storage,
+                true,
+            ),
+            (
+                "Vulkan, whatever its flags",
+                Backend::Vulkan,
+                DownlevelFlags::empty(),
+                false,
+            ),
+        ];
+        for (name, backend, flags, expected) in rows {
+            assert_eq!(texture_instance_data(backend, flags), expected, "{name}");
+        }
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {

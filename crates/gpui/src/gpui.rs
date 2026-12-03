@@ -45,6 +45,9 @@ mod interactive;
 mod key_dispatch;
 mod keymap;
 mod material;
+/// The scenes and comparison every renderer's backdrop golden rows share.
+#[cfg(any(test, feature = "test-support"))]
+pub mod material_goldens;
 mod path_builder;
 mod path_winding;
 mod platform;
