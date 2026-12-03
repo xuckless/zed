@@ -482,6 +482,15 @@ pub struct BackGestureEvent {
     pub source: BackGestureSource,
 }
 
+impl BackGestureEvent {
+    /// Where a back press with no pointer ([`BackGestureSource::Key`]) is delivered in a window
+    /// of `size`, since back gestures are hit-tested: the left edge, mid-height, where an edge
+    /// swipe would start. Every platform that sends key back presses uses it.
+    pub fn key_press_position(size: crate::Size<Pixels>) -> Point<Pixels> {
+        point(px(0.), size.height / 2.)
+    }
+}
+
 /// What produced a [`BackGestureEvent`]. No default: every gesture names
 /// its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

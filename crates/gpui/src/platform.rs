@@ -1591,6 +1591,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// follows it.
     fn set_gesture_tuning(&self, _tuning: crate::GestureTuning) {}
 
+    /// Whether the app handles back itself changed
+    /// ([`Window::set_framework_handles_back`](crate::Window::set_framework_handles_back)).
+    /// The default ignores it: platforms without a system back (desktops, iOS,
+    /// whose edge swipe the app claims per gesture) need no notice.
+    fn set_framework_handles_back(&self, _framework_handles_back: bool) {}
+
     /// Initialize the accessibility adapter with callbacks.
     fn a11y_init(&self, _callbacks: A11yCallbacks) {}
 

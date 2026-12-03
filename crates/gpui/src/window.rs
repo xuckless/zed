@@ -1474,6 +1474,14 @@ enum InputModality {
     Touch,
 }
 
+/// [`Window::set_framework_handles_back`]: what the platform was told, and the draw's answer so
+/// far.
+#[derive(Default)]
+struct FrameworkHandlesBack {
+    sent: bool,
+    this_frame: bool,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1552,6 +1560,8 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    /// Whether the app takes back presses ([`Window::set_framework_handles_back`]).
+    framework_handles_back: FrameworkHandlesBack,
     touch_prediction_enabled: bool,
     /// `Some` only while a pointer event is being dispatched.
     pointer_source: Option<PointerSource>,
@@ -2849,6 +2859,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
             touch_gestures: TouchGestureRecognizer::new(gesture_tuning),
+            framework_handles_back: FrameworkHandlesBack::default(),
             touch_prediction_enabled: true,
             pointer_source: None,
             touch_routes: FxHashMap::default(),
@@ -4363,6 +4374,36 @@ impl Window {
         self.platform_window.set_gesture_tuning(tuning);
     }
 
+    /// Says whether the element calling it handles back itself this frame (Flutter's
+    /// `SystemNavigator.setFrameworkHandlesBack`, fed as its `NavigationNotification`s are): a
+    /// page stack calls it with `true` while it can pop or a page vetoes pops, an element that
+    /// claims back presses (`on_back_gesture`) with `true` while it does. The window ORs the calls
+    /// made during a draw (render, prepaint or paint; an element that is not painted, such as an
+    /// invisible one, should not call it) and tells the platform once per draw, only when the
+    /// answer changed; a `false` adds nothing. Android then routes back presses and predictive back
+    /// gestures to the app as [`BackGestureEvent`](crate::BackGestureEvent)s instead of finishing
+    /// the Activity; the web traps the browser's back button. Starts `false`. A view drawn from its
+    /// cache (`AnyView::cached`) does not run its calls again, so a view that claims back must not
+    /// be cached.
+    pub fn set_framework_handles_back(&mut self, framework_handles_back: bool) {
+        self.framework_handles_back.this_frame |= framework_handles_back;
+    }
+
+    /// What the platform was last told ([`Window::set_framework_handles_back`]).
+    pub fn framework_handles_back(&self) -> bool {
+        self.framework_handles_back.sent
+    }
+
+    /// Ends a draw's [`Window::set_framework_handles_back`] answer: the platform hears it if it
+    /// changed, and the next draw starts from `false`.
+    fn send_framework_handles_back(&mut self) {
+        let handles = mem::take(&mut self.framework_handles_back.this_frame);
+        if handles != self.framework_handles_back.sent {
+            self.framework_handles_back.sent = handles;
+            self.platform_window.set_framework_handles_back(handles);
+        }
+    }
+
     /// The current state of the keyboard's modifiers
     pub fn modifiers(&self) -> Modifiers {
         self.modifiers
@@ -4462,6 +4503,7 @@ impl Window {
                 self.last_atlas_scale_factor = scale_factor;
             }
             self.draw_roots(cx);
+            self.send_framework_handles_back();
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
