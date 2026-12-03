@@ -4,6 +4,7 @@ mod a11y_host;
 mod alert;
 mod application;
 mod display;
+mod document_picker;
 mod events;
 mod keyboard;
 mod keyboard_inset;

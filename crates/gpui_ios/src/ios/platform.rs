@@ -19,7 +19,7 @@ use futures::{
 use gpui::{
     AccessibilityDisplaySettings, Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor,
     ClipboardItem, CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PathFilter, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
     WindowParams,
 };
@@ -69,6 +69,8 @@ pub(crate) struct IosPlatformState {
     text_scale_observer: RefCell<Option<ProcessInfoObserver>>,
     /// Makes each window's accessibility adapter (`set_a11y_host`); none until the app's platform installs one.
     pub(super) a11y_host: RefCell<Option<super::A11yHostFactory>>,
+    /// The last document picker's delegate, kept alive here as UIKit holds it weakly (document_picker.rs).
+    document_picker: RefCell<Option<Retained<super::document_picker::DocumentPickerDelegate>>>,
 }
 
 impl Default for IosPlatform {
@@ -97,6 +99,7 @@ impl IosPlatform {
             keyboard_layout_observer: RefCell::new(None),
             text_scale_observer: RefCell::new(None),
             a11y_host: RefCell::new(None),
+            document_picker: RefCell::new(None),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -154,9 +157,30 @@ impl IosPlatform {
         window.rootViewController()
     }
 
+    /// Where a document picker goes: the topmost presented controller, unless a picker is still up (UIKit would
+    /// present the second over the first, and the first's answer would be lost).
+    fn document_picker_presenter(&self) -> Result<Retained<UIViewController>> {
+        let open = self
+            .0
+            .document_picker
+            .borrow()
+            .as_ref()
+            .is_some_and(|delegate| delegate.is_open());
+        if open {
+            return Err(anyhow!("a document picker is already open"));
+        }
+        self.presented_view_controller()
+            .ok_or_else(|| anyhow!("no window to present the document picker from"))
+    }
+
     fn presented_view_controller(&self) -> Option<Retained<UIViewController>> {
         let mut view_controller = self.root_view_controller()?;
         while let Some(presented) = view_controller.presentedViewController() {
+            // One being dismissed is going away: UIKit refuses to present over it, and the new controller would
+            // never show (nor answer).
+            if presented.isBeingDismissed() {
+                break;
+            }
             view_controller = presented;
         }
         Some(view_controller)
@@ -331,31 +355,48 @@ impl Platform for IosPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: File picker receiver was dropped");
+        self.prompt_for_paths_filtered(options, Vec::new())
+    }
+
+    fn prompt_for_paths_filtered(
+        &self,
+        options: PathPromptOptions,
+        filters: Vec<PathFilter>,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        match self.document_picker_presenter() {
+            Ok(presenter) => {
+                let request = super::document_picker::open_request(&options, &filters);
+                let delegate =
+                    super::document_picker::present_open(&presenter, request, done_tx);
+                self.0.document_picker.replace(Some(delegate));
+            }
+            Err(error) => drop(done_tx.send(Err(error))),
         }
-        rx
+        done_rx
     }
 
     fn prompt_for_new_path(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        directory: &Path,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("Save dialog not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: Save dialog receiver was dropped");
+        let (done_tx, done_rx) = oneshot::channel();
+        match self.document_picker_presenter() {
+            Ok(presenter) => {
+                let delegate = super::document_picker::present_save(
+                    &presenter,
+                    directory,
+                    suggested_name,
+                    done_tx,
+                );
+                self.0.document_picker.replace(delegate);
+            }
+            Err(error) => drop(done_tx.send(Err(error))),
         }
-        rx
+        done_rx
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {
