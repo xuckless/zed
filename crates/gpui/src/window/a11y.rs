@@ -107,6 +107,7 @@ pub(crate) mod form;
 #[cfg(test)]
 mod form_tests;
 pub(crate) mod password;
+mod modal;
 mod relations;
 mod set_value;
 pub use password::PASSWORD_MASKING_CHARACTER;
@@ -650,6 +651,7 @@ impl A11yNodeBuilder {
             focus,
         };
         self.relations.apply(&mut update);
+        modal::block_background(&mut update);
         // Here, not as nodes are pushed: a node stays mutable on the stack (`A11ySubtreeBuilder::parent_node`).
         password::mask_passwords(&mut update);
 

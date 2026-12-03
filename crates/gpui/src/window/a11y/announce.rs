@@ -121,7 +121,7 @@ impl Announcements {
 }
 
 /// The last modal node in reading (document) order, as Flutter's `querySelectorAll('[aria-modal="true"]').last`.
-fn topmost_modal(update: &TreeUpdate, root: NodeId) -> Option<NodeId> {
+pub(super) fn topmost_modal(update: &TreeUpdate, root: NodeId) -> Option<NodeId> {
     let nodes: FxHashMap<NodeId, &Node> =
         update.nodes.iter().map(|(id, node)| (*id, node)).collect();
     let mut stack = vec![root];
