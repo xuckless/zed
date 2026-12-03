@@ -1672,6 +1672,29 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Offer screen readers an action of this element's own, named `label` (AccessKit's custom actions: Android's
+    /// `AccessibilityAction`, iOS's `UIAccessibilityCustomAction`, an AT-SPI action, a button in the web's semantics
+    /// tree), as a swiped row offers Delete. `id` tells the element's actions apart; `listener` runs when one is
+    /// picked. Call once per action.
+    fn aria_custom_action(
+        mut self,
+        id: i32,
+        label: impl Into<SharedString>,
+        listener: impl Fn(&mut crate::Window, &mut crate::App) + 'static,
+    ) -> Self {
+        let interactivity = self.interactivity();
+        interactivity.aria.custom_actions.push((id, label.into()));
+        interactivity.a11y_action_listeners.push((
+            accesskit::Action::CustomAction,
+            Box::new(move |data, window, cx| {
+                if data == Some(&accesskit::ActionData::CustomAction(id)) {
+                    listener(window, cx);
+                }
+            }),
+        ));
+        self
+    }
+
     /// Set this element to focusable.
     fn focusable(mut self) -> Self {
         self.interactivity().focusable = true;
@@ -2409,6 +2432,8 @@ pub(crate) struct AriaProperties {
     pub(crate) live: Option<accesskit::Live>,
     pub(crate) form: crate::window::a11y::form::FormProperties,
     pub(crate) controls: SmallVec<[SharedString; 1]>,
+    /// `aria_custom_action`: (id, label) per action.
+    pub(crate) custom_actions: SmallVec<[(i32, SharedString); 2]>,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -4194,6 +4219,12 @@ impl Interactivity {
         }
         for (action, _) in &self.a11y_action_listeners {
             node.add_action(*action);
+        }
+        for (id, label) in &self.aria.custom_actions {
+            node.push_custom_action(accesskit::CustomAction {
+                id: *id,
+                description: label.as_ref().into(),
+            });
         }
     }
 }
@@ -6112,6 +6143,24 @@ mod tests {
         let mut node = accesskit::Node::new(accesskit::Role::ListItem);
         interactivity.write_a11y_info(&mut node);
         assert_eq!(node.position_in_set(), Some(0));
+    }
+
+    /// Custom actions: each named on the node, and the node offers AccessKit's `CustomAction`.
+    #[test]
+    fn test_write_a11y_info_custom_actions() {
+        let mut div = div()
+            .id("row")
+            .aria_custom_action(1, "Delete", |_, _| {})
+            .aria_custom_action(2, "Archive", |_, _| {});
+        let mut node = accesskit::Node::new(accesskit::Role::Button);
+        div.interactivity().write_a11y_info(&mut node);
+        let named: Vec<(i32, &str)> = node
+            .custom_actions()
+            .iter()
+            .map(|action| (action.id, &*action.description))
+            .collect();
+        assert_eq!(named, [(1, "Delete"), (2, "Archive")]);
+        assert!(node.supports_action(accesskit::Action::CustomAction));
     }
 
     #[test]
