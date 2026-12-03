@@ -1,5 +1,5 @@
 use crate::{
-    Context, Div, InteractiveElement as _, IntoElement, ListAlignment, ListState,
+    AppContext as _, Context, Div, Entity, StyleRefinement, InteractiveElement as _, IntoElement, ListAlignment, ListState,
     ParentElement as _, Render, Stateful, StatefulInteractiveElement as _, Styled as _,
     TestAppContext, VisualTestContext, Window, div, list, px, uniform_list,
 };
@@ -401,4 +401,91 @@ fn a_container_that_fits_offers_no_scroll_action(cx: &mut TestAppContext) {
         ),
         (Some(0.), (false, false), false, false)
     );
+}
+
+/// A button below the fold: after [`ROWS`] rows in a scroll view, which sits after [`ROWS`] more rows of an outer
+/// scroll view when `nested`.
+struct BelowTheFold {
+    nested: bool,
+    clicks: Rc<RefCell<usize>>,
+}
+
+impl Render for BelowTheFold {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let clicks = self.clicks.clone();
+        let button = div()
+            .id("button")
+            .role(Role::Button)
+            .aria_label("below the fold")
+            .h(px(ROW))
+            .on_click(move |_, _, _| *clicks.borrow_mut() += 1);
+        let scroll_view = |id: &'static str| {
+            div()
+                .id(id)
+                .role(Role::ScrollView)
+                .w(px(200.))
+                .h(px(VIEWPORT))
+                .flex_none()
+                .overflow_y_scroll()
+                .children((0..ROWS).map(row))
+        };
+        let inner = scroll_view("inner").child(button);
+        match self.nested {
+            false => div().child(inner),
+            true => div().child(scroll_view("outer").child(inner)),
+        }
+    }
+}
+
+/// [`BelowTheFold`] drawn through a cached view, which reuses its last prepaint (hitboxes, node bounds) unless the
+/// window refreshes or the view notifies.
+struct CachedFold {
+    inner: Entity<BelowTheFold>,
+}
+
+impl Render for CachedFold {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.inner.clone().cached(StyleRefinement::default().size_full()))
+    }
+}
+
+/// A screen reader's Click on a node scrolled out of view: GPUI first scrolls it into view through every scroll
+/// container around it, then presses it, so its handler runs. Before, the press landed at the node's old centre,
+/// outside every container's view, and hit nothing. Inside a cached view the reveal must refresh the window, or the
+/// draw reuses the hitboxes at the old scroll offset. Rows: (name, nested, cached).
+#[crate::test]
+fn a_click_reveals_a_button_below_the_fold(cx: &mut TestAppContext) {
+    for (name, nested, cached) in [
+        ("one scroll view", false, false),
+        ("nested scroll views", true, false),
+        ("inside a cached view", false, true),
+    ] {
+        let clicks = Rc::new(RefCell::new(0));
+        let fold = BelowTheFold { nested, clicks: clicks.clone() };
+        let cx = match cached {
+            false => cx.add_window_view(move |_, _| fold).1,
+            true => cx.add_window_view(move |_, cx| CachedFold { inner: cx.new(|_| fold) }).1,
+        };
+        cx.simulate_a11y_activation();
+        let button = |cx: &mut VisualTestContext| {
+            let frame = frame(cx);
+            frame
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button)
+                .and_then(|(id, node)| Some((*id, node.bounds()?.y1 / frame.scale)))
+                .expect("the button has a node with bounds")
+        };
+        let (target, bottom) = button(cx);
+        assert!(bottom > f64::from(VIEWPORT), "{name}: starts below the fold");
+        cx.simulate_a11y_action(request(Action::Click, target, None));
+        assert_eq!(*clicks.borrow(), 1, "{name}: its handler ran");
+        assert_eq!(
+            button(cx).1,
+            f64::from(VIEWPORT),
+            "{name}: shown at the view's bottom"
+        );
+    }
 }

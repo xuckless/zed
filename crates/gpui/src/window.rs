@@ -8579,6 +8579,8 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
+                // A node scrolled out of view has no hitbox under its centre (window/a11y/scroll.rs).
+                self.reveal_a11y_click_target(request.target_node, cx);
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {

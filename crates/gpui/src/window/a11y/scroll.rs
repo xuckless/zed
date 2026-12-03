@@ -270,7 +270,22 @@ impl Window {
         moved
     }
 
-    /// Scrolls every scroll container around `node` (innermost first) so that it shows.
+    /// `Click`'s first step when no listener takes it: the press GPUI sends lands at the node's centre, which in a
+    /// node scrolled out of its containers' views hits nothing (or whatever covers that point). So it first shows
+    /// the node, as Flutter's engines ask the framework to (`SemanticsAction.showOnScreen`) when a screen reader
+    /// reaches a node off screen, and, when that moved anything, draws now so its bounds and hitbox are where the
+    /// press lands. The draw follows a refresh, as `handle_a11y_scroll`'s does: a cached view would otherwise reuse
+    /// its hitboxes at the old offset, and the refresh also asks on-demand platforms for the frame that shows the
+    /// move. Drawing here is safe: actions arrive in a task on the window's thread, never inside a frame or an
+    /// adapter's borrow (window.rs, `action_receiver`).
+    pub(crate) fn reveal_a11y_click_target(&mut self, node: NodeId, cx: &mut crate::App) {
+        if self.scroll_node_into_view(node, None) {
+            self.refresh();
+            self.draw(cx).clear(cx);
+        }
+    }
+
+    /// Scrolls every scroll container around `node` (innermost first) so that it shows; returns whether one moved.
     fn scroll_node_into_view(&mut self, node: NodeId, hint: Option<ScrollHint>) -> bool {
         let Some(mut target) = self.a11y.node_bounds.get(&node).copied() else {
             return false;
@@ -304,7 +319,7 @@ impl Window {
                 container.scroller.set_position(to);
                 // The node moves with its container's content.
                 target.origin -= to - current;
-                moved = true;
+                moved |= to != current;
             }
             ancestor = self.a11y.nodes.parents.get(&id).copied();
         }
