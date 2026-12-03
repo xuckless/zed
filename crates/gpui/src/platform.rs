@@ -1572,6 +1572,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         GpuTier::None
     }
 
+    /// Whether the frame just drawn left part of itself for the next one (Metal's backdrops on a drawable vended
+    /// before the layer could be read), so the window draws again.
+    fn needs_redraw(&self) -> bool {
+        false
+    }
+
+    /// How long the GPU took for the latest frame it finished since the last call, for the window's frame-time
+    /// governor ([`crate::MaterialGovernor`]). `None` when no frame finished since, or the renderer can't time them.
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
     // Mobile platform methods.

@@ -2020,6 +2020,10 @@ impl PlatformWindow for X11Window {
             .map_or(gpui::GpuTier::None, |renderer| renderer.gpu_tier())
     }
 
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.0.state.borrow().renderer.as_ref()?.gpu_frame_time()
+    }
+
     fn play_system_bell(&self) {
         // Volume 0% means don't increase or decrease from system volume
         let _ = self.0.xcb.bell(0);

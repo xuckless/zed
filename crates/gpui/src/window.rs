@@ -1528,6 +1528,8 @@ pub struct Window {
     pub(crate) next_frame: Frame,
     /// See [`Window::material_tier`].
     material_tier: MaterialTier,
+    /// Steps [`Window::material_tier`] down while the GPU's frames run over budget (patch 0156).
+    material_governor: crate::MaterialGovernor,
     /// When the window opened: custom materials' time counts from here.
     opened_at: Instant,
     next_hitbox_id: HitboxId,
@@ -2838,6 +2840,7 @@ impl Window {
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             // Set from the renderer and the app at the start of every draw, before anything paints.
             material_tier: MaterialTier::Solid,
+            material_governor: crate::MaterialGovernor::new(),
             opened_at: Instant::now(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -4477,11 +4480,30 @@ impl Window {
         {
             self.platform_window.end_composition();
         }
-        self.material_tier = crate::tier(
+        // Only frames that drew glass (at any tier, so a lowered tier can step back up) judge it: a slow frame
+        // without any says nothing about what glass costs.
+        let scene = &self.rendered_frame.scene;
+        let drew_glass = !scene.backdrops.is_empty()
+            || scene.custom_materials.iter().any(|material| {
+                (scene.material_shaders.get(material.material.shader))
+                    .is_some_and(|shader| shader.reads_backdrop)
+            });
+        if let Some(gpu_time) = self.platform_window.gpu_frame_time()
+            && drew_glass
+        {
+            self.material_governor.record(gpu_time);
+        }
+        let material_tier = crate::tier(
             self.platform_window.gpu_tier(),
             cx.reduce_transparency(),
             cx.material_tier_cap(),
+            self.material_governor.ceiling(),
         );
+        // Cached views painted their backdrops at the old tier: they paint again.
+        if material_tier != self.material_tier {
+            self.refresh();
+        }
+        self.material_tier = material_tier;
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -4687,6 +4709,9 @@ impl Window {
             self.scene_animation_interval.get().is_some(),
         );
         self.needs_present.set(false);
+        if self.platform_window.needs_redraw() {
+            self.invalidator.set_dirty(true);
+        }
         profiling::finish_frame!();
     }
 

@@ -18,9 +18,9 @@ fn actions(renderer: &WgpuHeadlessRenderer) -> Vec<Action> {
     renderer
         .core
         .backdrops
-        .steps
+        .regions
         .iter()
-        .map(|step| step.action)
+        .map(|region| region.action)
         .collect()
 }
 
@@ -131,6 +131,105 @@ fn a_pyramid_is_reused_while_nothing_under_it_changes() -> anyhow::Result<()> {
         }
         previous = Some(image);
     }
+    Ok(())
+}
+
+/// Far-apart panes of a batch capture a rect each; a later batch over an unchanged backdrop draws from an earlier
+/// capture; a pyramid serves its region in whichever batch reads it, so batches that trade places capture nothing.
+/// Each frame that reuses draws what a fresh renderer draws.
+#[cfg(target_os = "linux")]
+#[test]
+fn regions_reuse_pyramids_across_batches_and_frames() -> anyhow::Result<()> {
+    use Action::{Capture, Reuse};
+    use follow_up::*;
+    // A custom material that reads the backdrop at `custom`, the house glass at `glass`: two reading batches.
+    let pair = |custom: (f32, f32), glass: (f32, f32)| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 1920.0, 1080.0, gpui::red()));
+        for stripe in 0..48 {
+            scene.insert_primitive(solid_quad(
+                stripe as f32 * 40.0,
+                0.0,
+                20.0,
+                1080.0,
+                gpui::blue(),
+            ));
+        }
+        let material = reading(&mut scene, pane(custom.0, custom.1, 300.0, 200.0).bounds);
+        scene.insert_primitive(material);
+        scene.insert_primitive(pane(glass.0, glass.1, 300.0, 200.0));
+        scene.finish();
+        scene
+    };
+    let (left, right, beside) = ((100.0, 100.0), (1400.0, 700.0), (440.0, 100.0));
+    // (row name, scene, each region's action). Frames run in order on one renderer.
+    let rows = [
+        (
+            "far-apart panes capture a rect each",
+            far_apart(0),
+            vec![Capture; 10],
+        ),
+        (
+            "an unchanged frame reuses every rect",
+            far_apart(0),
+            vec![Reuse; 10],
+        ),
+        (
+            "two far-apart reading batches capture",
+            pair(left, right),
+            vec![Capture, Capture],
+        ),
+        (
+            "the batches trade places and reuse both",
+            pair(right, left),
+            vec![Reuse, Reuse],
+        ),
+        (
+            "a batch beside an untouched capture joins it",
+            pair(left, beside),
+            vec![Capture],
+        ),
+    ];
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    for (name, scene, expected) in rows {
+        let image = renderer.render_scene_to_image(&scene, FRAME)?;
+        assert_eq!(actions(&renderer), expected, "{name}");
+        let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, FRAME)?;
+        let diff = golden_diff(&image, &fresh);
+        assert!(diff.max_delta_e < 0.5, "{name}: {diff:?}");
+    }
+    Ok(())
+}
+
+/// The renderer times its frames on the GPU where the adapter has timestamp queries (patch 0156): a finished
+/// frame reports a time, once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_frame_reports_its_gpu_time() -> anyhow::Result<()> {
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    if renderer.core.gpu_timer.is_none() {
+        eprintln!(
+            "no timestamp queries on {}",
+            renderer.core.adapter_info.name
+        );
+        return Ok(());
+    }
+    let take = |renderer: &WgpuHeadlessRenderer| {
+        renderer
+            .core
+            .gpu_timer
+            .as_ref()
+            .and_then(|timer| timer.take())
+    };
+    renderer.render_scene(&follow_up::far_apart(0), follow_up::FRAME)?;
+    renderer
+        .core
+        .resources
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())?;
+    let time = take(&renderer);
+    assert!(time.is_some_and(|time| !time.is_zero()), "{time:?}");
+    assert_eq!(take(&renderer), None, "a frame is reported once");
     Ok(())
 }
 
@@ -384,6 +483,266 @@ fn backdrop_frame_times() -> anyhow::Result<()> {
             }
         }
         eprintln!("{name}: {:.3} ms per frame", gpu / 120.0 * 1000.0);
+    }
+    Ok(())
+}
+
+/// 1080p scenes for patch 0156's measurements: stripes, a marker under every pane (it moves every frame when
+/// `tick` changes, so every capture must be redone), then the panes.
+#[cfg(target_os = "linux")]
+mod follow_up {
+    use super::*;
+
+    pub const FRAME: Size<DevicePixels> = Size {
+        width: DevicePixels(1920),
+        height: DevicePixels(1080),
+    };
+
+    pub fn pane(x: f32, y: f32, width: f32, height: f32) -> gpui::PaintBackdrop {
+        let mut pane = golden_backdrop(BackdropMaterial::glass(), MaterialTier::Full);
+        pane.bounds = Bounds::new(
+            gpui::point(x.into(), y.into()),
+            gpui::size(width.into(), height.into()),
+        );
+        pane.content_mask.bounds = Bounds::new(
+            gpui::point(0.0.into(), 0.0.into()),
+            gpui::size(1920.0.into(), 1080.0.into()),
+        );
+        pane
+    }
+
+    fn stripes(scene: &mut Scene, tick: usize, panes: &[gpui::PaintBackdrop]) {
+        for stripe in 0..96 {
+            let mut color = gpui::red();
+            color.h = stripe as f32 / 96.0;
+            scene.insert_primitive(solid_quad(stripe as f32 * 20.0, 0.0, 20.0, 1080.0, color));
+        }
+        let mut marker = gpui::white();
+        marker.l = (tick % 2) as f32;
+        for pane in panes {
+            scene.insert_primitive(solid_quad(
+                pane.bounds.origin.x.0 + 8.0,
+                pane.bounds.origin.y.0 + 8.0,
+                4.0,
+                4.0,
+                marker,
+            ));
+        }
+    }
+
+    /// Ten small panes spread over the frame, one batch: their union is nearly the whole frame.
+    pub fn far_apart(tick: usize) -> Scene {
+        let panes: Vec<_> = (0..10)
+            .map(|index| {
+                pane(
+                    40.0 + (index % 5) as f32 * 420.0,
+                    60.0 + (index / 5) as f32 * 840.0,
+                    180.0,
+                    120.0,
+                )
+            })
+            .collect();
+        let mut scene = Scene::default();
+        stripes(&mut scene, tick, &panes);
+        for pane in &panes {
+            scene.insert_primitive(*pane);
+        }
+        scene.finish();
+        scene
+    }
+
+    /// A custom material that reads the backdrop as the house glass does: 18 px of frost, 28 px of reach.
+    pub fn reading(scene: &mut Scene, bounds: Bounds<ScaledPixels>) -> gpui::PaintCustomMaterial {
+        let shader = scene
+            .material_shaders
+            .register(
+                "// material prelude 1
+fn material(i: MaterialInput) -> vec4<f32> {
+    return vec4<f32>(backdrop(i.local, 18.), 1.);
+}
+",
+            )
+            .expect("a valid shader");
+        gpui::PaintCustomMaterial {
+            order: 0,
+            tier: MaterialTier::Full,
+            corner_shape: Default::default(),
+            bounds,
+            content_mask: gpui::ContentMask {
+                bounds: Bounds::new(
+                    gpui::point(0.0.into(), 0.0.into()),
+                    gpui::size(1920.0.into(), 1080.0.into()),
+                ),
+            },
+            corner_radii: gpui::Corners::all(16.0.into()),
+            material: gpui::CustomMaterial::new(shader, gpui::black()).reach(28.),
+            time: 0.,
+            scale: 1.,
+        }
+    }
+
+    /// A 5 × 2 checkerboard of panes 40 px apart (both reach 28 px): custom materials that read the backdrop and
+    /// house glass, the same order in the scene, so two reading batches. Nothing is drawn under a glass pane
+    /// between them.
+    pub fn two_batches(tick: usize) -> Scene {
+        let at = |index: usize| {
+            let (column, row) = (index % 5, index / 5);
+            pane(
+                100.0 + column as f32 * 340.0,
+                300.0 + row as f32 * 240.0,
+                300.0,
+                200.0,
+            )
+        };
+        let panes: Vec<_> = (0..10).map(at).collect();
+        let mut scene = Scene::default();
+        stripes(&mut scene, tick, &panes);
+        let custom = |index: &usize| (index % 5 + index / 5).is_multiple_of(2);
+        for index in (0..10).filter(custom) {
+            let material = reading(&mut scene, panes[index].bounds);
+            scene.insert_primitive(material);
+        }
+        for index in (0..10).filter(|index| !custom(index)) {
+            scene.insert_primitive(panes[index]);
+        }
+        scene.finish();
+        scene
+    }
+
+    /// GPU time per frame over `frames` frames cycling through `scenes`: the wait from submission to completion,
+    /// mean after 20 warm-up frames.
+    pub fn frame_ms(
+        renderer: &mut WgpuHeadlessRenderer,
+        scenes: &[Scene],
+        frames: usize,
+    ) -> anyhow::Result<f64> {
+        let mut gpu = 0.0;
+        for frame_index in 0..frames + 20 {
+            renderer.render_scene(&scenes[frame_index % scenes.len()], FRAME)?;
+            let submitted = std::time::Instant::now();
+            renderer
+                .core
+                .resources
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())?;
+            if frame_index >= 20 {
+                gpu += submitted.elapsed().as_secs_f64();
+            }
+        }
+        Ok(gpu / frames as f64 * 1000.0)
+    }
+}
+
+/// Patch 0156's measurements: 10 far-apart panes and two batches over one backdrop, capturing every frame and
+/// reusing (docs/material-cache.md, "Numbers"). Run with `scripts/patch-test.sh backdrop_follow_up_times
+/// --ignored --nocapture`; `VK_ICD_FILENAMES` picks lavapipe.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a measurement, not a check"]
+fn backdrop_follow_up_times() -> anyhow::Result<()> {
+    use follow_up::*;
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    eprintln!(
+        "adapter: {} ({:?})",
+        renderer.core.adapter_info.name, renderer.core.adapter_info.backend
+    );
+    // (row name, scene, the marker moves so every capture is redone)
+    let rows: [(&str, fn(usize) -> Scene, bool); 4] = [
+        ("10 far-apart panes, capturing", far_apart, true),
+        ("10 far-apart panes, reusing", far_apart, false),
+        (
+            "two batches over one backdrop, capturing",
+            two_batches,
+            true,
+        ),
+        ("two batches over one backdrop, reusing", two_batches, false),
+    ];
+    for (name, scene, capture) in rows {
+        let scenes = match capture {
+            true => vec![scene(0), scene(1)],
+            false => vec![scene(0)],
+        };
+        let reading_batches = scenes[0]
+            .batches()
+            .filter(|batch| gpui::backdrop_plan::reads(&scenes[0], batch))
+            .count();
+        let ms = frame_ms(&mut renderer, &scenes, 120)?;
+        eprintln!("{name} ({reading_batches} reading batches): {ms:.3} ms per frame");
+    }
+    Ok(())
+}
+
+/// The frame-time governor (patch 0156) on a load: a 2560 × 1600 frame of 20 large panes of heavy glass (54 px of
+/// frost, as at scale 3), capturing every frame, drawn at the tier the governor allows and timed by the renderer's
+/// own GPU timer. Prints each window's tier and mean GPU time. Run with `VK_ICD_FILENAMES` set to lavapipe:
+/// `scripts/patch-test.sh governor_steps_under_load --ignored --nocapture`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a measurement, not a check"]
+fn governor_steps_under_load() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let frame = Size {
+        width: DevicePixels(2560),
+        height: DevicePixels(1600),
+    };
+    let scene = |tick: usize, tier: MaterialTier| {
+        let mut scene = Scene::default();
+        for stripe in 0..128 {
+            let mut color = gpui::red();
+            color.h = (stripe + tick) as f32 % 128.0 / 128.0;
+            scene.insert_primitive(solid_quad(stripe as f32 * 20.0, 0.0, 20.0, 1600.0, color));
+        }
+        for index in 0..20 {
+            let mut pane = follow_up::pane(
+                40.0 + (index % 5) as f32 * 500.0,
+                40.0 + (index / 5) as f32 * 390.0,
+                460.0,
+                350.0,
+            );
+            pane.material = BackdropMaterial::glass().frost(54.0).depth(30.0);
+            pane.content_mask.bounds.size = gpui::size(2560.0.into(), 1600.0.into());
+            pane.tier = tier;
+            scene.insert_primitive(pane);
+        }
+        scene.finish();
+        scene
+    };
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    eprintln!(
+        "adapter: {} (GPU timer: {})",
+        renderer.core.adapter_info.name,
+        renderer.core.gpu_timer.is_some()
+    );
+    let mut governor = gpui::MaterialGovernor::new();
+    let mut window = (governor.ceiling(), Duration::ZERO, 0u32);
+    for tick in 0..20 * gpui::GOVERNOR_WINDOW as usize {
+        let ceiling = governor.ceiling();
+        renderer.render_scene(&scene(tick, ceiling), frame)?;
+        let submitted = std::time::Instant::now();
+        renderer
+            .core
+            .resources
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())?;
+        let waited = submitted.elapsed();
+        let gpu_time = renderer
+            .core
+            .gpu_timer
+            .as_ref()
+            .and_then(|timer| timer.take())
+            .unwrap_or(waited);
+        governor.record(gpu_time);
+        window = (window.0, window.1 + gpu_time, window.2 + 1);
+        if window.2 == gpui::GOVERNOR_WINDOW {
+            eprintln!(
+                "frames {:>4}: {:?}, mean {:.2} ms → {:?}",
+                tick + 1,
+                window.0,
+                (window.1 / window.2).as_secs_f64() * 1000.0,
+                governor.ceiling()
+            );
+            window = (governor.ceiling(), Duration::ZERO, 0);
+        }
     }
     Ok(())
 }

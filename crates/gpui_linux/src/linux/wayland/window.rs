@@ -2298,6 +2298,10 @@ impl PlatformWindow for WaylandWindow {
             .map_or(gpui::GpuTier::None, |renderer| renderer.gpu_tier())
     }
 
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.borrow().renderer.as_ref()?.gpu_frame_time()
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {

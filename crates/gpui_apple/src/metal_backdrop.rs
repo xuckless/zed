@@ -14,12 +14,20 @@
 //!
 //! A custom material whose shader reads the backdrop (patch 0154) is a reading batch too ([`reads`]): it splits the
 //! pass, captures and reuses its pyramid by the same rules, and draws its shader from it.
+//!
+//! Which rects a frame captures, at which batch, and which pyramid each element draws from is GPUI's
+//! `backdrop_plan` (patch 0156), as on wgpu and Direct3D 11: far-apart panes capture a rect each, a batch over an
+//! unchanged backdrop reads an earlier capture, and a pyramid is found by what it holds, whichever batch or frame
+//! captured it.
 
 use super::{InstanceBinding, InstanceBindings, MetalRenderer, new_command_encoder_for_texture};
 use anyhow::{Context as _, Result};
+use gpui::backdrop_plan::{
+    Acquired, BackdropPlan, MAX_LEVELS, PYRAMID_CACHE_BUDGET, PyramidCache, Region, level_extent,
+};
 use gpui::{
-    Bounds, DevicePixels, DrawOrder, GpuTier, MaterialUniforms, PaintBackdrop, PaintCustomMaterial,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Size, TransformationMatrix, point, size,
+    DevicePixels, DrawOrder, GpuTier, PaintBackdrop, PaintCustomMaterial, PrimitiveBatch, Quad,
+    Scene, Size,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
@@ -30,12 +38,7 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
-use std::{
-    hash::{DefaultHasher, Hash as _, Hasher as _},
-    mem,
-    ops::Range,
-    ptr, slice,
-};
+use std::{mem, ops::Range, ptr};
 
 /// Texture and buffer slots of material.metal's functions (scene.h exports them).
 #[repr(C)]
@@ -50,7 +53,7 @@ enum BackdropInputIndex {
     Uniforms = 3,
 }
 
-/// Where a batch's pyramid sits and how deep it is, in device pixels. One per batch.
+/// Where a region's pyramid sits and how deep it is, in device pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct BackdropUniforms {
@@ -68,121 +71,54 @@ struct BackdropUniforms {
 
 /// The owner's light direction default.
 const LIGHT: [f32; 2] = [-0.5, -0.86];
-/// The pyramid's deepest level (the owner's `Math.min(7, …)`).
-const MAX_LEVELS: u32 = 7;
-/// The pyramid texture grows in steps of this many pixels, so every level is exactly half the one above and a
-/// growing element reallocates rarely.
-const GRAIN: i32 = 1 << MAX_LEVELS;
 
-/// The capture texture and its levels, kept across frames: drawing allocates nothing until a capture outgrows it.
+/// A capture texture and its levels, kept across frames in the renderer's [`PyramidCache`].
 pub(super) struct Pyramid {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     /// One view per level, so a downsample step reads one level while it renders the next.
     levels: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
-/// Whether a batch's pyramid can serve the next frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Capture {
-    /// No: what was under the batch couldn't be keyed.
-    Stale,
-    /// While the key of what is under the batch ([`under_key`]) stays this.
-    Kept(u64),
+/// What a region of the plan does this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    /// Its batch ends the pass, captures it into its pyramid and resumes.
+    Capture,
+    /// Its pyramid already holds it: drawn with no capture and no split.
+    Reuse,
+    /// It can't be read this frame (a drawable vended before the window first showed a backdrop): its backdrops
+    /// wait a frame, its custom materials draw their fallback.
+    Skip,
 }
 
-/// One backdrop batch's pyramid, kept across frames: the n-th batch of a frame reuses the n-th of the last.
-struct BatchPyramid {
-    pyramid: Pyramid,
-    /// Where the capture sits in the pyramid.
-    uniforms: BackdropUniforms,
-    capture: Capture,
+/// One region of the frame being drawn: its pyramid's entry in the cache and what it does.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RegionDraw {
+    entry: usize,
+    pub(super) action: Action,
 }
 
-/// Where the frame being drawn is: which batch comes next, and the key of everything before it, which a later
-/// batch's key includes (glass over glass reads the glass under it). None once a batch can't be keyed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Frame {
-    next: usize,
-    chain: Option<u64>,
-}
-
-/// What a reading batch reads of the frame drawn before it ([`reads`]).
+/// What a reading batch reads of the frame drawn before it ([`reads`]): where its pass segment ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Read {
-    /// Each element's drawn area (bounds clipped by its mask) grown by its reach, joined; device pixels.
-    area: Bounds<ScaledPixels>,
-    /// The widest blur an element reads, device pixels: it sets the pyramid's depth.
-    blur: f32,
-    /// The batch's first and last element.
-    first: DrawOrder,
+    /// The batch's last element.
     pub(super) last: DrawOrder,
 }
 
-/// What `batch` reads of the frame drawn before it, or None for a batch that reads nothing. Backdrops read, blurring
-/// by their frost; custom materials read when their shader calls `backdrop`, blurring by up to their reach (patch
-/// 0154). One arm per kind that reads, as wgpu's and Direct3D 11's `reads`.
+/// What `batch` reads of the frame drawn before it, or None for a batch that reads nothing. Backdrops read; custom
+/// materials read when their shader calls `backdrop` (patch 0154). The kinds are `gpui::backdrop_plan::reads`'s.
 pub(super) fn reads(scene: &Scene, batch: &PrimitiveBatch) -> Option<Read> {
-    match batch {
-        PrimitiveBatch::Backdrops(range) => read(&scene.backdrops[range.clone()], backdrop_read),
-        PrimitiveBatch::CustomMaterials { shader, range }
-            if scene
-                .material_shaders
-                .get(*shader)
-                .is_some_and(|shader| shader.reads_backdrop) =>
-        {
-            read(&scene.custom_materials[range.clone()], custom_read)
-        }
+    let last = match batch {
+        PrimitiveBatch::Backdrops(range) => scene.backdrops[range.clone()]
+            .last()
+            .map(|backdrop: &PaintBackdrop| backdrop.order),
+        PrimitiveBatch::CustomMaterials { range, .. } => scene.custom_materials[range.clone()]
+            .last()
+            .map(|material: &PaintCustomMaterial| material.order),
         _ => None,
-    }
-}
-
-/// A reading element as (order, bounds, mask, reach, blur).
-type Reading = (
-    DrawOrder,
-    Bounds<ScaledPixels>,
-    Bounds<ScaledPixels>,
-    f32,
-    f32,
-);
-
-fn backdrop_read(backdrop: &PaintBackdrop) -> Reading {
-    (
-        backdrop.order,
-        backdrop.bounds,
-        backdrop.content_mask.bounds,
-        backdrop.material.reach(),
-        backdrop.material.frost,
-    )
-}
-
-fn custom_read(material: &PaintCustomMaterial) -> Reading {
-    (
-        material.order,
-        material.bounds,
-        material.content_mask.bounds,
-        material.material.reach,
-        material.material.reach,
-    )
-}
-
-/// The [`Read`] of a batch's elements; None for an empty batch.
-fn read<T>(items: &[T], reading: fn(&T) -> Reading) -> Option<Read> {
-    let first = reading(items.first()?).0;
-    let last = reading(items.last()?).0;
-    let area = items
-        .iter()
-        .map(|item| {
-            let (_, bounds, mask, reach, _) = reading(item);
-            bounds.intersect(&mask).dilate(ScaledPixels(reach))
-        })
-        .reduce(|a, b| a.union(&b))?;
-    let blur = items.iter().map(|item| reading(item).4).fold(0., f32::max);
-    Some(Read {
-        area,
-        blur,
-        first,
-        last,
-    })
+    };
+    last.filter(|_| gpui::backdrop_plan::reads(scene, batch))
+        .map(|last| Read { last })
 }
 
 /// The order of the first element that reads the frame after `after` (from the frame's start for None): where the
@@ -204,137 +140,19 @@ pub(super) fn next_read(scene: &Scene, after: Option<DrawOrder>) -> Option<DrawO
     backdrop.into_iter().chain(custom).min()
 }
 
-/// The backdrop pipelines and the pyramids a renderer reuses.
+/// The backdrop pipelines, the frame's plan and the pyramids a renderer keeps.
 pub(super) struct Backdrops {
     downsample: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     material: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    /// Indexed by the batch's place in the frame; None until that batch first captures.
-    batches: Vec<Option<BatchPyramid>>,
-    frame: Frame,
-}
-
-/// What a batch of backdrops does this frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Plan {
-    /// Draw nothing: the batch is off screen, or its target can't be read and nothing is kept.
-    Skip,
-    /// Draw from the pyramid kept from the last frame: nothing under the batch changed, so no capture, no blur and
-    /// no pass split.
-    Reuse,
-    /// Split the pass, capture `rect` and build the pyramid, then draw.
-    Capture(Bounds<DevicePixels>),
-}
-
-/// The plan for a batch: one row per case (see `a_batch_reuses_its_pyramid_while_nothing_under_it_changes`).
-fn plan(
-    rect: Option<Bounds<DevicePixels>>,
-    key: Option<u64>,
-    kept: Option<Capture>,
-    readable: bool,
-) -> Plan {
-    match (rect, kept, key) {
-        (None, _, _) => Plan::Skip,
-        (Some(_), Some(Capture::Kept(kept)), Some(key)) if kept == key => Plan::Reuse,
-        (Some(rect), _, _) if readable => Plan::Capture(rect),
-        (Some(_), _, _) => Plan::Skip,
-    }
-}
-
-/// A key for everything drawn under a reading batch whose first element is ordered `order` and that reads `rect`
-/// into a pyramid `levels` deep: the bytes of each primitive drawn before it (order at most `order`) that overlaps
-/// `rect`, chained after the earlier batches' keys. None when what is under it can change without the scene changing: a video surface under it, or
-/// any path (paths keep their bounds and order private).
-fn under_key(
-    scene: &Scene,
-    order: DrawOrder,
-    rect: Bounds<DevicePixels>,
-    levels: u32,
-    chain: u64,
-) -> Option<u64> {
-    let read = Bounds::new(
-        point(
-            ScaledPixels(rect.origin.x.0 as f32),
-            ScaledPixels(rect.origin.y.0 as f32),
-        ),
-        size(
-            ScaledPixels(rect.size.width.0 as f32),
-            ScaledPixels(rect.size.height.0 as f32),
-        ),
-    );
-    let under = |item_order: DrawOrder, bounds: &Bounds<ScaledPixels>| {
-        item_order <= order && bounds.intersects(&read)
-    };
-    let surface_under = scene
-        .surfaces
-        .iter()
-        .any(|surface| under(surface.order, &surface.bounds));
-    if surface_under || !scene.paths.is_empty() {
-        return None;
-    }
-    let mut hasher = DefaultHasher::new();
-    (
-        chain,
-        levels,
-        rect.origin.x.0,
-        rect.origin.y.0,
-        rect.size.width.0,
-        rect.size.height.0,
-    )
-        .hash(&mut hasher);
-    // One row per kind the renderer draws from `Scene`; a sprite's transform can draw it outside its bounds, so a
-    // transformed one always counts. Add a row for a new kind.
-    hash_under(&mut hasher, &scene.shadows, |s| under(s.order, &s.bounds));
-    hash_under(&mut hasher, &scene.quads, |q| under(q.order, &q.bounds));
-    hash_under(&mut hasher, &scene.underlines, |u| {
-        under(u.order, &u.bounds)
-    });
-    hash_under(&mut hasher, &scene.monochrome_sprites, |s| {
-        under(s.order, &s.bounds)
-            || (s.order <= order && s.transformation != TransformationMatrix::unit())
-    });
-    hash_under(&mut hasher, &scene.subpixel_sprites, |s| {
-        under(s.order, &s.bounds)
-            || (s.order <= order && s.transformation != TransformationMatrix::unit())
-    });
-    hash_under(&mut hasher, &scene.polychrome_sprites, |s| {
-        under(s.order, &s.bounds)
-    });
-    hash_under(&mut hasher, &scene.backdrops, |b| {
-        b.order < order && under(b.order, &b.reach_bounds())
-    });
-    // A custom material draws from its uniforms and shader only (patch 0154).
-    for material in scene
-        .custom_materials
-        .iter()
-        .filter(|m| m.order < order && under(m.order, &m.reach_bounds()))
-    {
-        hasher.write(MaterialUniforms::new(material, [0., 0.], false).as_bytes());
-        hasher.write_u64(material.material.shader.0);
-    }
-    Some(hasher.finish())
-}
-
-/// Hashes the bytes of each item `under` picks.
-fn hash_under<T: Copy>(hasher: &mut DefaultHasher, items: &[T], under: impl Fn(&T) -> bool) {
-    for item in items.iter().filter(|item| under(item)) {
-        // SAFETY: the scene's primitives are repr(C) structs of 4-byte scalars (or u16 pairs), laid out for the
-        // shaders, so they have no padding: every byte is initialised. The renderer copies them to the GPU the
-        // same way.
-        let bytes =
-            unsafe { slice::from_raw_parts((item as *const T).cast::<u8>(), mem::size_of::<T>()) };
-        hasher.write(bytes);
-    }
+    plan: BackdropPlan,
+    pyramids: PyramidCache<Pyramid>,
+    /// One per region of `plan`.
+    pub(super) regions: Vec<RegionDraw>,
+    /// The reading batch drawn next.
+    next: usize,
 }
 
 impl Backdrops {
-    /// A new frame: its first reading batch takes the first pyramid; a transparent window's capture differs.
-    pub(super) fn start_frame(&mut self, opaque: bool) {
-        self.frame = Frame {
-            next: 0,
-            chain: Some(opaque as u64),
-        };
-    }
-
     pub(super) fn new(
         device: &ProtocolObject<dyn MTLDevice>,
         library: &ProtocolObject<dyn MTLLibrary>,
@@ -350,11 +168,11 @@ impl Backdrops {
                 MTLPixelFormat::BGRA8Unorm,
                 true,
             )?,
-            batches: Vec::new(),
-            frame: Frame {
-                next: 0,
-                chain: Some(0),
-            },
+            plan: BackdropPlan::default(),
+            // BGRA8Unorm: four bytes a texel.
+            pyramids: PyramidCache::new(PYRAMID_CACHE_BUDGET, 4),
+            regions: Vec::new(),
+            next: 0,
         })
     }
 }
@@ -376,41 +194,15 @@ pub(super) fn quads_below(quads: &[Quad], read: Option<DrawOrder>) -> usize {
     }
 }
 
-/// The device-pixel rectangle a batch reads: its [`Read::area`], rounded out and clipped to the target. None when
-/// nothing of it is on screen.
-fn capture_rect(
-    read: Bounds<ScaledPixels>,
-    target: Size<DevicePixels>,
-    levels: u32,
-) -> Option<Bounds<DevicePixels>> {
-    // The origin on the grid of the deepest level, so a pane moving over a still backdrop builds the same pyramid
-    // (and every backend the same one: wgpu's capture_rect does this too).
-    let grid = 1 << levels;
-    let x0 = (read.origin.x.0.floor() as i32).max(0) / grid * grid;
-    let y0 = (read.origin.y.0.floor() as i32).max(0) / grid * grid;
-    let x1 = (read.bottom_right().x.0.ceil() as i32).min(target.width.0);
-    let y1 = (read.bottom_right().y.0.ceil() as i32).min(target.height.0);
-    (x1 > x0 && y1 > y0).then(|| {
-        Bounds::new(
-            point(DevicePixels(x0), DevicePixels(y0)),
-            size(DevicePixels(x1 - x0), DevicePixels(y1 - y0)),
-        )
-    })
-}
-
-/// The levels a batch whose widest frost is `frost` device pixels builds and reads. The shader mixes levels
-/// `floor(lod)` and `floor(lod) + 1`, with lod clamped below the count built (as wgpu's `levels_for`).
-fn levels_for(frost: f32) -> u32 {
-    match frost < 0.5 {
-        true => 0,
-        false => ((frost.log2() - 0.9).max(0.).floor() as u32 + 2).min(MAX_LEVELS),
+/// The uniforms the material reads `region` with from a pyramid texture of `texture` texels.
+fn uniforms(region: &Region, texture: [f32; 2]) -> BackdropUniforms {
+    BackdropUniforms {
+        origin: [region.rect.x as f32, region.rect.y as f32],
+        size: texture,
+        content: [region.rect.width as f32, region.rect.height as f32],
+        light: LIGHT,
+        max_lod: region.levels as f32,
     }
-}
-
-/// The pyramid size that holds `content`: rounded up to [`GRAIN`].
-fn pyramid_size(content: Size<DevicePixels>) -> Size<DevicePixels> {
-    let up = |n: i32| DevicePixels((n + GRAIN - 1) / GRAIN * GRAIN);
-    size(up(content.width.0), up(content.height.0))
 }
 
 impl MetalRenderer {
@@ -419,15 +211,72 @@ impl MetalRenderer {
         gpu_tier(&self.device)
     }
 
-    /// Draws a reading batch (backdrops, or custom materials that read the backdrop) at `depth` and returns the
-    /// encoder the frame goes on with. Unless nothing under the batch changed since the last frame, that ends
-    /// `encoder`'s pass, captures and blurs what it drew under the batch, and resumes in a new pass. Either way the
-    /// opaque prepass of the next segment (`quads`) runs first.
+    /// Whether the last frame skipped a region (its drawable was vended before the layer turned readable), so
+    /// the window draws another frame to show it.
+    pub fn needs_redraw(&self) -> bool {
+        (self.backdrops.regions.iter()).any(|region| region.action == Action::Skip)
+    }
+
+    /// How long the GPU took for the latest frame it finished since the last call, for the window's frame-time
+    /// governor (patch 0156).
+    pub fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        let nanos = self
+            .gpu_frame_nanos
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        (nanos > 0).then(|| std::time::Duration::from_nanos(nanos))
+    }
+
+    /// Plans the frame's captures and finds each region's pyramid (patch 0156). A target that can't be read
+    /// (`readable` false) captures nothing: regions its pyramids don't hold wait a frame.
+    pub(super) fn start_backdrops(
+        &mut self,
+        scene: &Scene,
+        viewport_size: Size<DevicePixels>,
+        readable: bool,
+    ) -> Result<()> {
+        let backdrops = &mut self.backdrops;
+        backdrops.next = 0;
+        backdrops.regions.clear();
+        // A transparent window's capture differs from an opaque one's.
+        backdrops
+            .plan
+            .plan(scene, viewport_size, self.opaque as u64);
+        if backdrops.plan.regions.is_empty() {
+            return Ok(());
+        }
+        backdrops.pyramids.begin_frame();
+        for region in &backdrops.plan.regions {
+            let (entry, action) = match backdrops.pyramids.acquire(region) {
+                Acquired::Reuse(entry) => (entry, Action::Reuse),
+                Acquired::Capture(entry) => (entry, Action::Capture),
+                Acquired::Allocate(extent) => {
+                    let pyramid = new_pyramid(&self.device, extent)?;
+                    (
+                        backdrops.pyramids.insert(pyramid, extent, region),
+                        Action::Capture,
+                    )
+                }
+            };
+            let action = match (action, readable) {
+                (Action::Capture, false) => {
+                    backdrops.pyramids.forget(entry);
+                    Action::Skip
+                }
+                (action, _) => action,
+            };
+            backdrops.regions.push(RegionDraw { entry, action });
+        }
+        Ok(())
+    }
+
+    /// Draws the next reading batch (backdrops, or custom materials that read the backdrop) at `depth` and returns
+    /// the encoder the frame goes on with. When the batch captures regions, that ends `encoder`'s pass, captures
+    /// and blurs them, and resumes in a new pass. Either way the opaque prepass of the next segment (`quads`) runs
+    /// first.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_backdrops(
         &mut self,
         batch: PrimitiveBatch,
-        read: Read,
         scene: &Scene,
         instance_bindings: &InstanceBindings,
         encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
@@ -438,34 +287,28 @@ impl MetalRenderer {
         quads: Range<usize>,
         depth: f64,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
-        let index = self.backdrops.frame.next;
-        self.backdrops.frame.next += 1;
-        let levels = levels_for(read.blur);
-        let rect = capture_rect(read.area, viewport_size, levels);
-        let key = match (rect, self.backdrops.frame.chain) {
-            (Some(rect), Some(chain)) => under_key(scene, read.first, rect, levels, chain),
-            _ => None,
-        };
-        // An off-screen batch draws nothing a later one reads; one that can't be keyed ends keying for the frame.
-        if rect.is_some() {
-            self.backdrops.frame.chain = key;
-        }
-        // A drawable vended before the window first showed a backdrop can't be read: its backdrops wait a frame.
-        let kept = self
+        let index = self.backdrops.next;
+        self.backdrops.next += 1;
+        let captures = self
             .backdrops
+            .plan
             .batches
             .get(index)
-            .and_then(|batch| batch.as_ref())
-            .map(|batch| batch.capture);
-        let plan = plan(rect, key, kept, !target.isFramebufferOnly());
-
-        let encoder = match plan {
-            Plan::Skip | Plan::Reuse => encoder,
-            Plan::Capture(rect) => {
+            .map_or(0..0, |batch| batch.captures.clone());
+        let splits = self.backdrops.regions[captures.clone()]
+            .iter()
+            .any(|region| region.action == Action::Capture);
+        let encoder = match splits {
+            false => encoder,
+            true => {
                 encoder.endEncoding();
-                self.capture(command_buffer, target, rect, levels, index, key)?;
+                for region in captures {
+                    if self.backdrops.regions[region].action == Action::Capture {
+                        self.capture(command_buffer, target, region)?;
+                    }
+                }
                 let depth_texture = self.depth_texture_matching(target)?;
-                let encoder = new_command_encoder_for_texture(
+                new_command_encoder_for_texture(
                     command_buffer,
                     target,
                     &depth_texture,
@@ -477,78 +320,106 @@ impl MetalRenderer {
                         blue: 0.,
                         alpha: 0.,
                     },
-                )?;
-                super::bind_globals(&encoder, &viewport_size, &depth_scale);
-                encoder
+                )?
             }
         };
+        super::bind_globals(&encoder, &viewport_size, &depth_scale);
         encoder.setViewport(viewport(viewport_size, 0., 1.));
         self.draw_opaque_quads(quads, instance_bindings, &encoder);
         encoder.setDepthStencilState(Some(&self.depth_test_state));
         encoder.setViewport(viewport(viewport_size, depth, depth));
-        let kept = match plan {
-            Plan::Reuse | Plan::Capture(_) => {
-                self.backdrops.batches.get(index).and_then(Option::as_ref)
+
+        // One draw per run, from its region's pyramid; a region that can't be read this frame has none.
+        let runs = self
+            .backdrops
+            .plan
+            .batches
+            .get(index)
+            .map_or(&[][..], |batch| {
+                &self.backdrops.plan.runs[batch.runs.clone()]
+            });
+        for run in runs {
+            let region = &self.backdrops.plan.regions[run.region];
+            let draw = self.backdrops.regions[run.region];
+            let pyramid = match draw.action {
+                Action::Capture | Action::Reuse => self.backdrops.pyramids.get(draw.entry),
+                Action::Skip => None,
+            };
+            let kept = pyramid.map(|pyramid| {
+                let size = [
+                    pyramid.texture.width() as f32,
+                    pyramid.texture.height() as f32,
+                ];
+                (pyramid, uniforms(region, size))
+            });
+            // One arm per kind `reads` names.
+            match (&batch, kept) {
+                (PrimitiveBatch::Backdrops(range), Some((pyramid, uniforms))) => {
+                    encoder.setRenderPipelineState(&self.backdrops.material);
+                    draw_materials(
+                        &encoder,
+                        &instance_bindings.backdrops,
+                        pyramid,
+                        &uniforms,
+                        range.start + run.elements.start..range.start + run.elements.end,
+                    );
+                }
+                (PrimitiveBatch::CustomMaterials { shader, range }, kept) => {
+                    let capture =
+                        kept.map(|(pyramid, uniforms)| (pyramid, prelude_capture(&uniforms)));
+                    self.custom_materials.draw(
+                        &encoder,
+                        scene,
+                        *shader,
+                        range.start + run.elements.start..range.start + run.elements.end,
+                        MTLPixelFormat::BGRA8Unorm,
+                        [viewport_size.width.0 as f32, viewport_size.height.0 as f32],
+                        capture
+                            .as_ref()
+                            .map(|(pyramid, capture)| (&*pyramid.texture, capture)),
+                    );
+                    // A custom material binds its uniforms at the globals' slot.
+                    super::bind_globals(&encoder, &viewport_size, &depth_scale);
+                }
+                (_, _) => {}
             }
-            Plan::Skip => None,
-        };
-        // One arm per kind `reads` names; a custom material without a pyramid draws its fallback.
-        match (batch, kept) {
-            (PrimitiveBatch::Backdrops(range), Some(kept)) => {
-                encoder.setRenderPipelineState(&self.backdrops.material);
-                draw_materials(&encoder, &instance_bindings.backdrops, kept, range);
-            }
-            (PrimitiveBatch::CustomMaterials { shader, range }, kept) => {
-                let capture =
-                    kept.map(|kept| (&*kept.pyramid.texture, prelude_capture(&kept.uniforms)));
-                self.custom_materials.draw(
-                    &encoder,
-                    scene,
-                    shader,
-                    range,
-                    MTLPixelFormat::BGRA8Unorm,
-                    [viewport_size.width.0 as f32, viewport_size.height.0 as f32],
-                    capture
-                        .as_ref()
-                        .map(|(texture, capture)| (*texture, capture)),
-                );
-            }
-            (_, _) => {}
         }
         Ok(encoder)
     }
 
-    /// Copies `rect` of `target` into the level 0 of batch `index`'s pyramid, builds the `levels` the batch
-    /// reads and records what it holds.
+    /// Copies region `index`'s rect of `target` into level 0 of its pyramid and builds the levels it reads.
     fn capture(
-        &mut self,
+        &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         target: &ProtocolObject<dyn MTLTexture>,
-        rect: Bounds<DevicePixels>,
-        levels: u32,
         index: usize,
-        key: Option<u64>,
     ) -> Result<()> {
         let Backdrops {
             downsample,
-            batches,
+            plan,
+            pyramids,
+            regions,
             ..
-        } = &mut self.backdrops;
-        let batch_pyramid = pyramid_holding(batches, index, &self.device, rect.size)?;
-        let pyramid = &batch_pyramid.pyramid;
+        } = &self.backdrops;
+        let region = &plan.regions[index];
+        let pyramid = pyramids
+            .get(regions[index].entry)
+            .context("a captured region has a pyramid")?;
+        let rect = region.rect;
 
         let blit = command_buffer
             .blitCommandEncoder()
             .context("creating backdrop blit encoder")?;
-        // SAFETY: rect lies inside the target (capture_rect clips it) and the pyramid holds its size at level 0;
-        // both textures are BGRA8Unorm and alive until the command buffer completes (the frame retains them).
+        // SAFETY: rect lies inside the target (the plan clips it) and the pyramid holds its size at level 0 (the
+        // cache sized it); both textures are BGRA8Unorm and alive until the command buffer completes (the frame
+        // retains them).
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                 target,
                 0,
                 0,
-                MTLOrigin { x: rect.origin.x.0 as usize, y: rect.origin.y.0 as usize, z: 0 },
-                MTLSize { width: rect.size.width.0 as usize, height: rect.size.height.0 as usize, depth: 1 },
+                MTLOrigin { x: rect.x as usize, y: rect.y as usize, z: 0 },
+                MTLSize { width: rect.width as usize, height: rect.height as usize, depth: 1 },
                 &pyramid.texture,
                 0,
                 0,
@@ -558,20 +429,19 @@ impl MetalRenderer {
         blit.endEncoding();
 
         // The captured part of a level: half the one above, rounded up.
-        let captured = |level: usize| {
-            let scale = (1 << level) as f32;
+        let captured = |level: u32| {
             [
-                (rect.size.width.0 as f32 / scale).ceil(),
-                (rect.size.height.0 as f32 / scale).ceil(),
+                level_extent(rect.width, level) as f32,
+                level_extent(rect.height, level) as f32,
             ]
         };
-        for level in 1..=levels as usize {
+        for level in 1..=region.levels {
             let source_content = captured(level - 1);
             let content = captured(level);
             let pass = MTLRenderPassDescriptor::new();
             // SAFETY: Index zero is within the render pass's color attachment array.
             let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            attachment.setTexture(Some(&pyramid.levels[level]));
+            attachment.setTexture(Some(&pyramid.levels[level as usize]));
             attachment.setLoadAction(MTLLoadAction::DontCare);
             attachment.setStoreAction(MTLStoreAction::Store);
             let encoder = command_buffer
@@ -590,7 +460,7 @@ impl MetalRenderer {
             // SAFETY: the view of the level above matches the shader's source slot; one triangle covers the viewport.
             unsafe {
                 encoder.setFragmentTexture_atIndex(
-                    Some(&pyramid.levels[level - 1]),
+                    Some(&pyramid.levels[level as usize - 1]),
                     BackdropInputIndex::Source as usize,
                 );
                 encoder.setFragmentBytes_length_atIndex(
@@ -602,18 +472,6 @@ impl MetalRenderer {
             }
             encoder.endEncoding();
         }
-
-        batch_pyramid.uniforms = BackdropUniforms {
-            origin: [rect.origin.x.0 as f32, rect.origin.y.0 as f32],
-            size: [
-                pyramid.texture.width() as f32,
-                pyramid.texture.height() as f32,
-            ],
-            content: [rect.size.width.0 as f32, rect.size.height.0 as f32],
-            light: LIGHT,
-            max_lod: levels as f32,
-        };
-        batch_pyramid.capture = key.map_or(Capture::Stale, Capture::Kept);
         Ok(())
     }
 }
@@ -633,42 +491,6 @@ fn prelude_capture(uniforms: &BackdropUniforms) -> [f32; 8] {
     ]
 }
 
-/// Batch `index`'s pyramid, made or regrown when `content` doesn't fit; what it held is then stale.
-fn pyramid_holding<'a>(
-    batches: &'a mut Vec<Option<BatchPyramid>>,
-    index: usize,
-    device: &ProtocolObject<dyn MTLDevice>,
-    content: Size<DevicePixels>,
-) -> Result<&'a mut BatchPyramid> {
-    if batches.len() <= index {
-        batches.resize_with(index + 1, || None);
-    }
-    let slot = &mut batches[index];
-    let held = slot.as_ref().map(|batch| {
-        size(
-            DevicePixels(batch.pyramid.texture.width() as i32),
-            DevicePixels(batch.pyramid.texture.height() as i32),
-        )
-    });
-    match held {
-        Some(held) if held.width >= content.width && held.height >= content.height => {}
-        held => {
-            let grown = held.map_or(content, |held| {
-                size(
-                    held.width.max(content.width),
-                    held.height.max(content.height),
-                )
-            });
-            *slot = Some(BatchPyramid {
-                pyramid: new_pyramid(device, pyramid_size(grown))?,
-                uniforms: BackdropUniforms::default(),
-                capture: Capture::Stale,
-            });
-        }
-    }
-    slot.as_mut().context("the pyramid was just made")
-}
-
 /// The whole target, at depths `znear` to `zfar`.
 fn viewport(target: Size<DevicePixels>, znear: f64, zfar: f64) -> MTLViewport {
     MTLViewport {
@@ -681,16 +503,16 @@ fn viewport(target: Size<DevicePixels>, znear: f64, zfar: f64) -> MTLViewport {
     }
 }
 
-/// Draws the batch's materials from the pyramid into the resumed pass.
+/// Draws `backdrops` of the scene from `pyramid` into the resumed pass.
 fn draw_materials(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     instances: &InstanceBinding,
-    batch: &BatchPyramid,
+    pyramid: &Pyramid,
+    uniforms: &BackdropUniforms,
     backdrops: Range<usize>,
 ) {
-    let uniforms = &batch.uniforms;
     // SAFETY: the scene's backdrops were written to `instances` with the shader's layout (152-byte rows, checked
-    // below), the uniforms are copied by Metal, and the pyramid lives in the renderer past the frame.
+    // by the tests), the uniforms are copied by Metal, and the pyramid lives in the renderer past the frame.
     unsafe {
         encoder.setVertexBuffer_offset_atIndex(
             Some(&instances.buffer),
@@ -708,7 +530,7 @@ fn draw_materials(
             BackdropInputIndex::Uniforms as usize,
         );
         encoder.setFragmentTexture_atIndex(
-            Some(&batch.pyramid.texture),
+            Some(&pyramid.texture),
             BackdropInputIndex::Pyramid as usize,
         );
         encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -721,15 +543,16 @@ fn draw_materials(
     }
 }
 
+/// A pyramid texture of `extent` texels at level 0, with a view per level.
 fn new_pyramid(
     device: &ProtocolObject<dyn MTLDevice>,
-    texture_size: Size<DevicePixels>,
+    (width, height): (u32, u32),
 ) -> Result<Pyramid> {
     let descriptor = MTLTextureDescriptor::new();
-    // SAFETY: the size is positive (a multiple of GRAIN) and the level count fits it.
+    // SAFETY: the size is positive (whole granules) and the level count fits it.
     unsafe {
-        descriptor.setWidth(texture_size.width.0 as usize);
-        descriptor.setHeight(texture_size.height.0 as usize);
+        descriptor.setWidth(width as usize);
+        descriptor.setHeight(height as usize);
         descriptor.setMipmapLevelCount(MAX_LEVELS as usize + 1);
     }
     descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);

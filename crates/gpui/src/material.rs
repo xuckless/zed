@@ -10,6 +10,7 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// The glass material a renderer draws from what is behind an element: blur, refraction at a curved bezel, tint and
 /// rim light.
@@ -238,14 +239,143 @@ impl GpuTier {
 ///
 /// One ceiling per input; add a row for a new input. The scene adds one more per backdrop: one over a native view
 /// draws Solid, since the view is composited beneath the window where no renderer can read it.
-pub fn tier(gpu: GpuTier, reduce_transparency: bool, cap: MaterialTier) -> MaterialTier {
+pub fn tier(
+    gpu: GpuTier,
+    reduce_transparency: bool,
+    cap: MaterialTier,
+    governor: MaterialTier,
+) -> MaterialTier {
     let reduce_transparency_ceiling = match reduce_transparency {
         true => MaterialTier::Solid,
         false => MaterialTier::Full,
     };
-    [gpu.material_ceiling(), reduce_transparency_ceiling, cap]
+    [
+        gpu.material_ceiling(),
+        reduce_transparency_ceiling,
+        cap,
+        governor,
+    ]
+    .into_iter()
+    .fold(MaterialTier::Full, Ord::min)
+}
+
+/// Frames the governor averages before it judges: the owner's glass shader's rule (engine.ts), 45 frames.
+pub const GOVERNOR_WINDOW: u32 = 45;
+/// A window whose frames take longer than this on average on the GPU is slow: under about 42 frames a second,
+/// as the owner's glass shader judges.
+pub const GOVERNOR_BUDGET: Duration = Duration::from_millis(24);
+/// A window whose frames average under this is good. Half the budget, so a tier that only just fits doesn't step
+/// up and down by turns.
+pub const GOVERNOR_GOOD: Duration = Duration::from_millis(12);
+/// Good windows in a row before the first step back up; each step down doubles it, up to [`GOVERNOR_PATIENCE_MAX`].
+const GOVERNOR_PATIENCE: u32 = 2;
+/// The most good windows a step up ever waits for.
+pub const GOVERNOR_PATIENCE_MAX: u32 = 64;
+
+/// How a window of frames went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameVerdict {
+    /// Over [`GOVERNOR_BUDGET`] on average.
+    Slow,
+    /// Between [`GOVERNOR_GOOD`] and the budget.
+    Steady,
+    /// Under [`GOVERNOR_GOOD`].
+    Good,
+}
+
+impl FrameVerdict {
+    /// The verdict on frames whose GPU time averages `mean`. One row per band, slowest first.
+    pub fn of(mean: Duration) -> Self {
+        [
+            (GOVERNOR_BUDGET, FrameVerdict::Slow),
+            (GOVERNOR_GOOD, FrameVerdict::Steady),
+        ]
         .into_iter()
-        .fold(MaterialTier::Full, Ord::min)
+        .find(|(above, _)| mean > *above)
+        .map_or(FrameVerdict::Good, |(_, verdict)| verdict)
+    }
+}
+
+/// The frame-time governor's state between windows: the tier it allows, how many good windows a step up waits
+/// for, and how many it has seen in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Governed {
+    /// The highest tier it allows.
+    pub ceiling: MaterialTier,
+    /// Good windows in a row a step up needs.
+    pub patience: u32,
+    /// Good windows in a row so far.
+    pub good: u32,
+}
+
+/// The governor's transition: `state × verdict → next`. Slow steps the ceiling down a tier (Full → Blur → Solid)
+/// and doubles the patience; good counts towards a step back up; steady starts the count over.
+pub fn govern(state: Governed, verdict: FrameVerdict) -> Governed {
+    use MaterialTier::*;
+    // The tiers below and above each ceiling, one row per tier.
+    let (down, up) = match state.ceiling {
+        Full => (Blur, Full),
+        Blur => (Solid, Full),
+        Solid => (Solid, Blur),
+    };
+    match verdict {
+        FrameVerdict::Slow if down != state.ceiling => Governed {
+            ceiling: down,
+            patience: (state.patience * 2).min(GOVERNOR_PATIENCE_MAX),
+            good: 0,
+        },
+        FrameVerdict::Slow | FrameVerdict::Steady => Governed { good: 0, ..state },
+        FrameVerdict::Good if up == state.ceiling => Governed { good: 0, ..state },
+        FrameVerdict::Good if state.good + 1 >= state.patience => Governed {
+            ceiling: up,
+            good: 0,
+            ..state
+        },
+        FrameVerdict::Good => Governed {
+            good: state.good + 1,
+            ..state
+        },
+    }
+}
+
+/// Steps a window's material tier down while its GPU frames run over budget and back up once they run well again
+/// (patch 0156): one more input of [`tier`]. It judges every [`GOVERNOR_WINDOW`] frames it is told of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialGovernor {
+    state: Governed,
+    frames: u32,
+    total: Duration,
+}
+
+impl MaterialGovernor {
+    /// A governor allowing everything.
+    pub const fn new() -> Self {
+        Self {
+            state: Governed {
+                ceiling: MaterialTier::Full,
+                patience: GOVERNOR_PATIENCE,
+                good: 0,
+            },
+            frames: 0,
+            total: Duration::ZERO,
+        }
+    }
+
+    /// The highest tier it allows now.
+    pub fn ceiling(&self) -> MaterialTier {
+        self.state.ceiling
+    }
+
+    /// Counts a frame that took `gpu_time` on the GPU; at the end of a window, judges it.
+    pub fn record(&mut self, gpu_time: Duration) {
+        self.frames += 1;
+        self.total += gpu_time;
+        if self.frames >= GOVERNOR_WINDOW {
+            self.state = govern(self.state, FrameVerdict::of(self.total / self.frames));
+            self.frames = 0;
+            self.total = Duration::ZERO;
+        }
+    }
 }
 
 /// A backdrop material in the scene: the renderer draws `material` from what it drew before it in `bounds`.
@@ -349,7 +479,135 @@ mod tests {
             ),
         ];
         for (name, gpu, reduce_transparency, cap, expected) in rows {
-            assert_eq!(tier(gpu, reduce_transparency, cap), expected, "{name}");
+            assert_eq!(
+                tier(gpu, reduce_transparency, cap, Full),
+                expected,
+                "{name}"
+            );
+        }
+        // (name, GPU tier, the governor's ceiling) → tier, with no cap and reduce transparency off.
+        let governed = [
+            ("the governor lowers a high GPU", Gpu::High, Blur, Blur),
+            ("the governor down to solid", Gpu::High, Solid, Solid),
+            ("the governor never raises a low GPU", Gpu::Low, Full, Blur),
+        ];
+        for (name, gpu, governor, expected) in governed {
+            assert_eq!(tier(gpu, false, Full, governor), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_governor_steps_by_its_table() {
+        use FrameVerdict::*;
+        use MaterialTier::*;
+        let at = |ceiling, patience, good| Governed {
+            ceiling,
+            patience,
+            good,
+        };
+        // (name, state, verdict, next): one row per (state, verdict), rejected steps included.
+        let rows = [
+            (
+                "slow steps full down to blur",
+                at(Full, 2, 0),
+                Slow,
+                at(Blur, 4, 0),
+            ),
+            (
+                "slow steps blur down to solid",
+                at(Blur, 4, 1),
+                Slow,
+                at(Solid, 8, 0),
+            ),
+            (
+                "slow at solid stays",
+                at(Solid, 8, 3),
+                Slow,
+                at(Solid, 8, 0),
+            ),
+            (
+                "patience stops doubling",
+                at(Blur, 64, 0),
+                Slow,
+                at(Solid, 64, 0),
+            ),
+            (
+                "steady keeps the tier, the count starts over",
+                at(Blur, 4, 3),
+                Steady,
+                at(Blur, 4, 0),
+            ),
+            ("steady at full", at(Full, 2, 0), Steady, at(Full, 2, 0)),
+            (
+                "good counts towards a step up",
+                at(Blur, 4, 2),
+                Good,
+                at(Blur, 4, 3),
+            ),
+            (
+                "the last good window steps blur up",
+                at(Blur, 4, 3),
+                Good,
+                at(Full, 4, 0),
+            ),
+            (
+                "solid steps up to blur",
+                at(Solid, 2, 1),
+                Good,
+                at(Blur, 2, 0),
+            ),
+            (
+                "good at full has nothing to step up to",
+                at(Full, 2, 1),
+                Good,
+                at(Full, 2, 0),
+            ),
+        ];
+        for (name, state, verdict, expected) in rows {
+            assert_eq!(govern(state, verdict), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn frames_are_judged_by_their_mean() {
+        use FrameVerdict::*;
+        let ms = Duration::from_millis;
+        // (name, mean GPU time, verdict): one row per band and edge.
+        let rows = [
+            ("well within budget", ms(4), Good),
+            ("at the good line", ms(12), Good),
+            ("between good and the budget", ms(18), Steady),
+            ("at the budget", ms(24), Steady),
+            ("over the budget", ms(25), Slow),
+        ];
+        for (name, mean, expected) in rows {
+            assert_eq!(FrameVerdict::of(mean), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_governor_judges_whole_windows() {
+        use MaterialTier::*;
+        let ms = Duration::from_millis;
+        // (name, frames' GPU times in order, ceiling after them).
+        let rows: [(&str, Vec<Duration>, MaterialTier); 4] = [
+            (
+                "a window not yet full changes nothing",
+                vec![ms(40); 44],
+                Full,
+            ),
+            ("a slow window steps down", vec![ms(40); 45], Blur),
+            ("two slow windows step down twice", vec![ms(40); 90], Solid),
+            (
+                "four good windows after a slow one step back up",
+                [vec![ms(40); 45], vec![ms(5); 180]].concat(),
+                Full,
+            ),
+        ];
+        for (name, frames, expected) in rows {
+            let mut governor = MaterialGovernor::new();
+            frames.into_iter().for_each(|time| governor.record(time));
+            assert_eq!(governor.ceiling(), expected, "{name}");
         }
     }
 
@@ -528,6 +786,77 @@ mod tests {
                 .update(cx, |_, window, _| window.material_tier())
                 .unwrap();
             assert_eq!(tier, expected.first().copied().unwrap_or(Solid), "{name}");
+        }
+    }
+
+    #[crate::test]
+    fn the_window_steps_its_tier_by_its_gpu_frame_time(cx: &mut crate::TestAppContext) {
+        use MaterialTier::*;
+        let ms = Duration::from_millis;
+        /// A window that draws no glass.
+        struct Plain;
+        impl crate::Render for Plain {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl crate::IntoElement {
+                crate::div()
+            }
+        }
+        // (name, whether the window shows glass, the renderer's GPU time per frame, frames drawn, the tier after
+        // them). A frame judges the one drawn before it, so the first judges nothing.
+        let rows = [
+            (
+                "frames within budget keep the glass",
+                true,
+                Some(ms(5)),
+                46,
+                Full,
+            ),
+            (
+                "a slow window of frames draws blur",
+                true,
+                Some(ms(40)),
+                46,
+                Blur,
+            ),
+            ("two slow windows draw solid", true, Some(ms(40)), 91, Solid),
+            (
+                "a renderer that can't time frames keeps the glass",
+                true,
+                None,
+                90,
+                Full,
+            ),
+            (
+                "slow frames without glass don't judge it",
+                false,
+                Some(ms(40)),
+                90,
+                Full,
+            ),
+        ];
+        for (name, glass, gpu_time, frames, expected) in rows {
+            let window: crate::AnyWindowHandle = match glass {
+                true => cx.add_window(|_, _| Glass(1.)).into(),
+                false => cx.add_window(|_, _| Plain).into(),
+            };
+            cx.test_window(window).set_gpu_tier(GpuTier::High);
+            cx.test_window(window).set_gpu_frame_time(gpu_time);
+            // Every frame drawn and presented, unthrottled, as the display asks for them.
+            for _ in 0..frames {
+                cx.test_window(window)
+                    .simulate_frame_request(crate::RequestFrameOptions {
+                        force_render: true,
+                        require_presentation: true,
+                        ..Default::default()
+                    });
+            }
+            let tier = window
+                .update(cx, |_, window, _| window.material_tier())
+                .unwrap();
+            assert_eq!(tier, expected, "{name}");
         }
     }
 

@@ -3,30 +3,23 @@
 //! Ported from the owner's glass shader (private) @ 8bba8d9 (`engine.ts`: `pyramid` and `pass`; the shader is
 //! `shaders_material.wgsl`); the Parallax owner's own code, contributed under Apache-2.0.
 //!
-//! Each `Backdrops` batch reads the frame drawn before it. Where it must capture, the renderer ends its pass there,
-//! copies the batch's capture rect (the union of its backdrops' reach, clipped to the frame) into level 0 of the
-//! batch's pyramid, builds the levels its frost needs (Dual Kawase, half size each), resumes the pass and draws the
-//! materials, which read any blur radius from that one pyramid. A batch whose capture rect holds what it held last
-//! frame (same hash of the primitives drawn under it) reuses its pyramid and draws inside the pass, with no split.
-//! A surface that can't be copied from (GL, WebGL2) draws such frames off screen and blits them on at the end.
-//! See docs/material-wgpu.md.
+//! GPUI's `backdrop_plan` (patch 0156) plans the frame: the regions it captures, which reading batch captures each,
+//! and which region each element draws from. Where a batch captures, the renderer ends its pass there, copies each
+//! region's rect into level 0 of a pyramid, builds the levels its frost needs (Dual Kawase, half size each),
+//! resumes the pass and draws the materials, which read any blur radius from their region's pyramid. A region whose
+//! key a kept pyramid holds (nothing under it changed, whichever batch or frame captured it) draws from that
+//! pyramid with no capture and no split. A surface that can't be copied from (GL, WebGL2) draws such frames off
+//! screen and blits them on at the end. See docs/material-wgpu.md and docs/material-cache.md.
 
 use super::InstanceBinding;
 use bytemuck::{Pod, Zeroable};
-use gpui::{
-    Bounds, DevicePixels, MaterialUniforms, PaintBackdrop, PaintCustomMaterial, PaintedPath,
-    PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size,
+use gpui::backdrop_plan::{
+    Acquired, BackdropPlan, MAX_LEVELS, PYRAMID_CACHE_BUDGET, PyramidCache, level_extent, reads,
 };
-use gpui_util::collections::FxHasher;
-use smallvec::SmallVec;
-use std::hash::Hasher as _;
+use gpui::{DevicePixels, PrimitiveBatch, Scene, Size};
+use std::hash::{Hash as _, Hasher as _};
 use std::num::NonZeroU64;
 use std::ops::Range;
-
-/// Levels built below level 0 at most (the source's cap).
-const MAX_LEVELS: u32 = 7;
-/// Pyramid textures are sized in multiples of this, so every level is exactly half the one above.
-const PYRAMID_GRANULE: u32 = 1 << MAX_LEVELS;
 
 /// The material shader over each instance transport.
 pub(super) const STORAGE_SHADERS: &str = concat!(
@@ -53,44 +46,21 @@ struct CaptureParams {
     pad: f32,
 }
 
-/// A rectangle of whole device pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct PixelRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// What a batch does this frame.
+/// What a region does this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    /// Nothing of it is on screen.
-    Skip,
-    /// Ends the pass, captures and builds its pyramid, resumes the pass, then draws.
+    /// Its batch ends the pass, captures it and builds its pyramid, then resumes.
     Capture,
-    /// Its pyramid still holds what is under it: draws inside the pass.
+    /// A kept pyramid holds it: drawn inside the pass.
     Reuse,
 }
 
-/// What a pyramid holds, so the next frame can tell whether it may reuse it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Held {
-    hash: u64,
-    rect: PixelRect,
-    levels: u32,
-}
-
-/// One `Backdrops` batch of the frame being drawn.
+/// One region of the frame being drawn: its pyramid in the cache, what it does, its uniform slot (a capture's
+/// build levels take the slots after it).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Step {
-    pub rect: PixelRect,
-    pub levels: u32,
-    /// Quads drawn before it, so the frame can stop its opaque prepass there.
-    pub quad_cursor: u32,
-    pub hash: u64,
+pub(super) struct RegionDraw {
+    entry: usize,
     pub action: Action,
-    /// Its material's uniform slot; a capture's build levels take the slots after it.
     slot: u32,
 }
 
@@ -112,116 +82,16 @@ pub(super) struct FramePlan {
     pub target: FrameTarget,
 }
 
-/// The levels a blur radius (device pixels) reads: the shader mixes levels `floor(lod)` and `floor(lod) + 1`.
-pub(super) fn levels_for(frost: f32) -> u32 {
-    if frost < 0.5 {
-        return 0;
-    }
-    let lod = (frost.log2() - 0.9).max(0.0);
-    (lod.floor() as u32 + 2).min(MAX_LEVELS)
-}
-
-/// The pixels a batch captures: its reach clipped to the frame, the origin on the grid of its deepest level, so a
-/// pane moving over a still backdrop builds the same pyramid. `None` when none of it is on screen.
-pub(super) fn capture_rect(
-    reach: Bounds<ScaledPixels>,
-    frame: Size<DevicePixels>,
-    levels: u32,
-) -> Option<PixelRect> {
-    let grid = 1u32 << levels;
-    let frame_width = frame.width.0.max(0) as f32;
-    let frame_height = frame.height.0.max(0) as f32;
-    let left = reach.origin.x.0.clamp(0.0, frame_width).floor() as u32;
-    let top = reach.origin.y.0.clamp(0.0, frame_height).floor() as u32;
-    let right = (reach.origin.x.0 + reach.size.width.0)
-        .clamp(0.0, frame_width)
-        .ceil() as u32;
-    let bottom = (reach.origin.y.0 + reach.size.height.0)
-        .clamp(0.0, frame_height)
-        .ceil() as u32;
-    let x = left / grid * grid;
-    let y = top / grid * grid;
-    (right > left && bottom > top).then_some(PixelRect {
-        x,
-        y,
-        width: right - x,
-        height: bottom - y,
+/// Whether reading batch `step` of `plan` captures a region.
+fn captures(plan: &BackdropPlan, regions: &[RegionDraw], step: usize) -> bool {
+    plan.batches.get(step).is_some_and(|batch| {
+        regions[batch.captures.clone()]
+            .iter()
+            .any(|region| region.action == Action::Capture)
     })
 }
 
-/// What a batch reads of the frame drawn before it: the union of its primitives' reach and the deepest blur it
-/// reads, device pixels.
-pub(super) struct Reads {
-    reach: Option<Bounds<ScaledPixels>>,
-    blur: f32,
-}
-
-/// What `batch` reads of the frame drawn before it, or `None` for a batch that reads nothing: backdrops, and custom
-/// materials whose shader calls `backdrop` (patch 0154), which blur by up to their reach. One arm per kind that
-/// reads; every such batch is a step with its own capture and pyramid.
-pub(super) fn reads(scene: &Scene, batch: &PrimitiveBatch) -> Option<Reads> {
-    match batch {
-        PrimitiveBatch::Backdrops(range) => {
-            let backdrops = &scene.backdrops[range.clone()];
-            Some(Reads {
-                reach: backdrops
-                    .iter()
-                    .map(PaintBackdrop::reach_bounds)
-                    .reduce(|union, reach| union.union(&reach)),
-                blur: backdrops
-                    .iter()
-                    .map(|backdrop| backdrop.material.frost)
-                    .fold(0.0, f32::max),
-            })
-        }
-        PrimitiveBatch::CustomMaterials { shader, range }
-            if scene
-                .material_shaders
-                .get(*shader)
-                .is_some_and(|shader| shader.reads_backdrop) =>
-        {
-            let materials = &scene.custom_materials[range.clone()];
-            Some(Reads {
-                reach: materials
-                    .iter()
-                    .map(PaintCustomMaterial::reach_bounds)
-                    .reduce(|union, reach| union.union(&reach)),
-                blur: materials
-                    .iter()
-                    .map(|material| material.material.reach)
-                    .fold(0.0, f32::max),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Whether a batch must capture, given what its pyramid holds.
-fn action(held: Option<Held>, rect: Option<PixelRect>, levels: u32, hash: u64) -> Action {
-    match (rect, held) {
-        (None, _) => Action::Skip,
-        (Some(rect), Some(held))
-            if held.hash == hash && held.rect == rect && held.levels >= levels =>
-        {
-            Action::Reuse
-        }
-        (Some(_), _) => Action::Capture,
-    }
-}
-
-/// A pyramid texture big enough for `rect`, in whole granules.
-fn pyramid_extent(rect: PixelRect) -> (u32, u32) {
-    (
-        rect.width.next_multiple_of(PYRAMID_GRANULE),
-        rect.height.next_multiple_of(PYRAMID_GRANULE),
-    )
-}
-
-fn level_extent(size: u32, level: u32) -> u32 {
-    size.div_ceil(1 << level)
-}
-
-/// One batch's blur pyramid, kept across frames.
+/// One batch's blur pyramid.
 struct Pyramid {
     texture: wgpu::Texture,
     /// Render targets of levels 1 and below (index 0 is level 1).
@@ -230,7 +100,6 @@ struct Pyramid {
     material_group: wgpu::BindGroup,
     /// Level `k` is built from the group at index `k - 1`, which reads level `k - 1` alone.
     build_groups: Vec<wgpu::BindGroup>,
-    held: Option<Held>,
 }
 
 /// The off-screen frame, kept across frames.
@@ -240,7 +109,7 @@ struct IndirectFrame {
     group: wgpu::BindGroup,
 }
 
-/// Pipelines and buffers, built on the first frame that draws a backdrop.
+/// Pipelines, buffers and pyramids, built on the first frame that draws a backdrop.
 struct Resources {
     format: wgpu::TextureFormat,
     premultiplied_alpha: bool,
@@ -252,7 +121,7 @@ struct Resources {
     uniforms: wgpu::Buffer,
     uniform_stride: u64,
     uniform_slots: u32,
-    pyramids: Vec<Pyramid>,
+    pyramids: PyramidCache<Pyramid>,
     indirect: Option<IndirectFrame>,
 }
 
@@ -271,16 +140,17 @@ pub(super) struct Shared<'a> {
 #[derive(Default)]
 pub(super) struct BackdropRenderer {
     resources: Option<Resources>,
-    /// This frame's batches, in drawing order.
-    pub steps: Vec<Step>,
+    /// This frame's captures and draws.
+    plan: BackdropPlan,
+    /// One per region of `plan`.
+    pub regions: Vec<RegionDraw>,
     target: Option<FrameTarget>,
     /// Scratch kept across frames, so planning a frame allocates nothing once warm.
     uniform_bytes: Vec<u8>,
-    path_scratch: (Vec<PathPaint>, Vec<PathCurve>, Vec<PathTile>),
 }
 
 impl BackdropRenderer {
-    /// Plans the frame: which batches capture, where the opaque prepass stops, and whether the frame is drawn off
+    /// Plans the frame: which regions capture, where the opaque prepass stops, and whether the frame is drawn off
     /// screen. Writes the frame's uniforms.
     pub fn prepare(
         &mut self,
@@ -290,11 +160,16 @@ impl BackdropRenderer {
         frame_copyable: bool,
         clear_color: wgpu::Color,
     ) -> FramePlan {
-        self.steps.clear();
+        self.regions.clear();
         let quad_count = scene.quads.len() as u32;
-        let reads_any = !(scene.backdrops.is_empty() && scene.custom_materials.is_empty())
-            && scene.batches().any(|batch| reads(scene, &batch).is_some());
-        if !reads_any {
+        let mut frame_key = gpui_util::collections::FxHasher::default();
+        (
+            shared.premultiplied_alpha,
+            [clear_color.r, clear_color.g, clear_color.b, clear_color.a].map(f64::to_bits),
+        )
+            .hash(&mut frame_key);
+        self.plan.plan(scene, frame, frame_key.finish());
+        if self.plan.batches.is_empty() {
             self.target = None;
             return FramePlan {
                 opaque_cut: quad_count,
@@ -312,73 +187,53 @@ impl BackdropRenderer {
         };
         let resources = self.resources.insert(resources);
 
-        // Each reading batch's capture rect, from its reach and deepest blur.
+        // Each region's pyramid: the one that holds it, or one to capture into.
+        resources.pyramids.begin_frame();
+        let mut slots = 0u32;
+        for region in &self.plan.regions {
+            let (entry, action) = match resources.pyramids.acquire(region) {
+                Acquired::Reuse(entry) => (entry, Action::Reuse),
+                Acquired::Capture(entry) => (entry, Action::Capture),
+                Acquired::Allocate(extent) => {
+                    let pyramid = resources.new_pyramid(shared.device, extent);
+                    (
+                        resources.pyramids.insert(pyramid, extent, region),
+                        Action::Capture,
+                    )
+                }
+            };
+            self.regions.push(RegionDraw {
+                entry,
+                action,
+                slot: slots,
+            });
+            slots += match action {
+                Action::Reuse => 1,
+                Action::Capture => 1 + region.levels,
+            };
+        }
+        resources.ensure_uniform_slots(shared.device, slots);
+
+        // The prepass stops at the first batch that captures.
         let mut quad_cursor = 0u32;
+        let mut reading = 0;
+        let mut opaque_cut = quad_count;
         for batch in scene.batches() {
             if let PrimitiveBatch::Quads(range) = &batch {
                 quad_cursor += range.len() as u32;
             }
-            match reads(scene, &batch) {
-                None => {}
-                Some(Reads { reach, blur }) => {
-                    let levels = levels_for(blur);
-                    let rect = reach.and_then(|reach| capture_rect(reach, frame, levels));
-                    self.steps.push(Step {
-                        rect: rect.unwrap_or_default(),
-                        levels,
-                        quad_cursor,
-                        hash: 0,
-                        action: if rect.is_some() {
-                            Action::Capture
-                        } else {
-                            Action::Skip
-                        },
-                        slot: 0,
-                    });
+            if reads(scene, &batch) {
+                if captures(&self.plan, &self.regions, reading) {
+                    opaque_cut = opaque_cut.min(quad_cursor);
                 }
+                reading += 1;
             }
         }
 
-        hash_steps(
-            scene,
-            &mut self.steps,
-            &mut self.path_scratch,
-            (frame, clear_color, shared.premultiplied_alpha),
-        );
-
-        // Decide each batch, then give out uniform slots and size the pyramids.
-        let mut slots = 0u32;
-        let mut opaque_cut = quad_count;
-        for (index, step) in self.steps.iter_mut().enumerate() {
-            let held = resources
-                .pyramids
-                .get(index)
-                .and_then(|pyramid| pyramid.held);
-            let rect = (step.action != Action::Skip).then_some(step.rect);
-            step.action = action(held, rect, step.levels, step.hash);
-            step.slot = slots;
-            slots += match step.action {
-                Action::Skip => 0,
-                Action::Reuse => 1,
-                Action::Capture => 1 + step.levels,
-            };
-            if step.action == Action::Capture {
-                opaque_cut = opaque_cut.min(step.quad_cursor);
-            }
-        }
-        resources.ensure_uniform_slots(shared.device, slots);
-        for (index, step) in self.steps.iter().enumerate() {
-            if step.action == Action::Capture {
-                resources.ensure_pyramid(shared.device, index, step.rect);
-                resources.pyramids[index].held = Some(Held {
-                    hash: step.hash,
-                    rect: step.rect,
-                    levels: step.levels,
-                });
-            }
-        }
-
-        let capturing = self.steps.iter().any(|step| step.action == Action::Capture);
+        let capturing = self
+            .regions
+            .iter()
+            .any(|region| region.action == Action::Capture);
         let target = if capturing && !frame_copyable {
             resources.ensure_indirect(shared.device, frame);
             FrameTarget::Indirect
@@ -397,15 +252,11 @@ impl BackdropRenderer {
         };
         let stride = resources.uniform_stride as usize;
         self.uniform_bytes.clear();
-        for (index, step) in self.steps.iter().enumerate() {
-            if step.action == Action::Skip {
+        for (region, draw) in self.plan.regions.iter().zip(&self.regions) {
+            let Some(pyramid) = resources.pyramids.get(draw.entry) else {
                 continue;
-            }
-            let pyramid = &resources.pyramids[index];
-            let size = [
-                pyramid.texture.width() as f32,
-                pyramid.texture.height() as f32,
-            ];
+            };
+            let (width, height) = (pyramid.texture.width(), pyramid.texture.height());
             let mut slot = |params: CaptureParams| {
                 let start = self.uniform_bytes.len();
                 self.uniform_bytes
@@ -413,25 +264,22 @@ impl BackdropRenderer {
                 self.uniform_bytes.resize(start + stride, 0);
             };
             slot(CaptureParams {
-                origin: [step.rect.x as f32, step.rect.y as f32],
-                size,
-                valid: [step.rect.width as f32, step.rect.height as f32],
-                max_lod: step.levels as f32,
+                origin: [region.rect.x as f32, region.rect.y as f32],
+                size: [width as f32, height as f32],
+                valid: [region.rect.width as f32, region.rect.height as f32],
+                max_lod: region.levels as f32,
                 pad: 0.0,
             });
-            if step.action == Action::Capture {
+            if draw.action == Action::Capture {
                 // Level k reads level k - 1.
-                for level in 1..=step.levels {
+                for level in 1..=region.levels {
                     let read = level - 1;
                     slot(CaptureParams {
                         origin: [0.0, 0.0],
-                        size: [
-                            (pyramid.texture.width() >> read) as f32,
-                            (pyramid.texture.height() >> read) as f32,
-                        ],
+                        size: [(width >> read) as f32, (height >> read) as f32],
                         valid: [
-                            level_extent(step.rect.width, read) as f32,
-                            level_extent(step.rect.height, read) as f32,
+                            level_extent(region.rect.width, read) as f32,
+                            level_extent(region.rect.height, read) as f32,
                         ],
                         max_lod: 0.0,
                         pad: 0.0,
@@ -454,76 +302,83 @@ impl BackdropRenderer {
         }
     }
 
-    /// Whether batch `step` ends the pass to capture.
+    /// Whether reading batch `step` ends the pass to capture.
     pub fn captures(&self, step: usize) -> bool {
-        self.steps
-            .get(step)
-            .is_some_and(|step| step.action == Action::Capture)
+        captures(&self.plan, &self.regions, step)
     }
 
-    /// Copies batch `step`'s capture rect from the frame drawn so far and builds its pyramid. Call between passes.
+    /// Copies the regions reading batch `step` captures from the frame drawn so far and builds their pyramids.
+    /// Call between passes.
     pub fn capture(&self, encoder: &mut wgpu::CommandEncoder, step: usize, frame: &wgpu::Texture) {
-        let (Some(resources), Some(step_data)) = (&self.resources, self.steps.get(step)) else {
+        let (Some(resources), Some(batch)) = (&self.resources, self.plan.batches.get(step)) else {
             return;
         };
         let source = match (self.target, &resources.indirect) {
             (Some(FrameTarget::Indirect), Some(indirect)) => &indirect.texture,
             _ => frame,
         };
-        let pyramid = &resources.pyramids[step];
-        let rect = step_data.rect;
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: source,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: rect.x,
-                    y: rect.y,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &pyramid.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: rect.width,
-                height: rect.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        for level in 1..=step_data.levels {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("backdrop_pyramid_level"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &pyramid.level_views[level as usize - 1],
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+        for index in batch.captures.clone() {
+            let (region, draw) = (&self.plan.regions[index], &self.regions[index]);
+            let Some(pyramid) = resources.pyramids.get(draw.entry) else {
+                continue;
+            };
+            if draw.action != Action::Capture {
+                continue;
+            }
+            let rect = region.rect;
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: rect.x,
+                        y: rect.y,
+                        z: 0,
                     },
-                    depth_slice: None,
-                })],
-                ..Default::default()
-            });
-            pass.set_viewport(
-                0.0,
-                0.0,
-                level_extent(rect.width, level) as f32,
-                level_extent(rect.height, level) as f32,
-                0.0,
-                1.0,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &pyramid.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rect.width,
+                    height: rect.height,
+                    depth_or_array_layers: 1,
+                },
             );
-            pass.set_pipeline(&resources.build);
-            pass.set_bind_group(
-                2,
-                &pyramid.build_groups[level as usize - 1],
-                &[resources.uniform_offset(step_data.slot + level)],
-            );
-            pass.draw(0..3, 0..1);
+            for level in 1..=region.levels {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("backdrop_pyramid_level"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &pyramid.level_views[level as usize - 1],
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    ..Default::default()
+                });
+                pass.set_viewport(
+                    0.0,
+                    0.0,
+                    level_extent(rect.width, level) as f32,
+                    level_extent(rect.height, level) as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_pipeline(&resources.build);
+                pass.set_bind_group(
+                    2,
+                    &pyramid.build_groups[level as usize - 1],
+                    &[resources.uniform_offset(draw.slot + level)],
+                );
+                pass.draw(0..3, 0..1);
+            }
         }
     }
 
@@ -533,19 +388,30 @@ impl BackdropRenderer {
         self.resources.as_ref().map(|resources| &resources.layout)
     }
 
-    /// Batch `step`'s pyramid group and the offset of its capture parameters, for custom materials that read it.
-    /// `None` when the batch is off screen.
-    pub fn pyramid(&self, step: usize) -> Option<(&wgpu::BindGroup, wgpu::DynamicOffset)> {
-        let (resources, step_data) = (self.resources.as_ref()?, self.steps.get(step)?);
-        (step_data.action != Action::Skip).then(|| {
-            (
-                &resources.pyramids[step].material_group,
-                resources.uniform_offset(step_data.slot),
-            )
+    /// Reading batch `step`'s draws: each run of its elements (indices into the batch) with its region's pyramid
+    /// group and the offset of its capture parameters.
+    pub fn runs(
+        &self,
+        step: usize,
+    ) -> impl Iterator<Item = (Range<usize>, &wgpu::BindGroup, wgpu::DynamicOffset)> {
+        let runs = self
+            .plan
+            .batches
+            .get(step)
+            .map_or(&[][..], |batch| &self.plan.runs[batch.runs.clone()]);
+        runs.iter().filter_map(|run| {
+            let resources = self.resources.as_ref()?;
+            let draw = self.regions.get(run.region)?;
+            let pyramid = resources.pyramids.get(draw.entry)?;
+            Some((
+                run.elements.clone(),
+                &pyramid.material_group,
+                resources.uniform_offset(draw.slot),
+            ))
         })
     }
 
-    /// Draws batch `step`'s materials into the pass.
+    /// Draws reading batch `step`'s materials into the pass, one draw per run.
     pub fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -553,23 +419,19 @@ impl BackdropRenderer {
         instances: &InstanceBinding,
         range: Range<u32>,
     ) {
-        let (Some(resources), Some(step_data)) = (&self.resources, self.steps.get(step)) else {
+        let Some(resources) = &self.resources else {
             return;
         };
-        if step_data.action == Action::Skip || range.is_empty() {
-            return;
-        }
         pass.set_pipeline(&resources.material);
         pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(
-            2,
-            &resources.pyramids[step].material_group,
-            &[resources.uniform_offset(step_data.slot)],
-        );
-        pass.draw(
-            0..4,
-            instances.first_instance + range.start..instances.first_instance + range.end,
-        );
+        for (elements, group, offset) in self.runs(step) {
+            pass.set_bind_group(2, group, &[offset]);
+            let first = instances.first_instance + range.start;
+            pass.draw(
+                0..4,
+                first + elements.start as u32..first + elements.end as u32,
+            );
+        }
     }
 
     /// Blits an off-screen frame onto the surface. Nothing for a frame drawn on the surface.
@@ -597,203 +459,6 @@ impl BackdropRenderer {
         pass.set_bind_group(2, &indirect.group, &[0]);
         pass.draw(0..3, 0..1);
     }
-}
-
-/// One hash per batch of what is drawn under its capture rect before it: every primitive there (bytes, draw order
-/// left out, so unrelated inserts elsewhere don't change it) and the hashes of earlier batches drawn there.
-fn hash_steps(
-    scene: &Scene,
-    steps: &mut [Step],
-    scratch: &mut (Vec<PathPaint>, Vec<PathCurve>, Vec<PathTile>),
-    frame_key: (Size<DevicePixels>, wgpu::Color, bool),
-) {
-    let (frame, clear, premultiplied) = frame_key;
-    let mut hashers: SmallVec<[FxHasher; 4]> = steps
-        .iter()
-        .map(|step| {
-            let mut hasher = FxHasher::default();
-            for word in [
-                step.rect.x,
-                step.rect.y,
-                step.rect.width,
-                step.rect.height,
-                frame.width.0 as u32,
-                frame.height.0 as u32,
-                premultiplied as u32,
-            ] {
-                hasher.write_u32(word);
-            }
-            for channel in [clear.r, clear.g, clear.b, clear.a] {
-                hasher.write_u64(channel.to_bits());
-            }
-            hasher
-        })
-        .collect();
-    let rects: SmallVec<[Bounds<ScaledPixels>; 4]> = steps
-        .iter()
-        .map(|step| {
-            Bounds::new(
-                gpui::point(
-                    ScaledPixels(step.rect.x as f32),
-                    ScaledPixels(step.rect.y as f32),
-                ),
-                gpui::size(
-                    ScaledPixels(step.rect.width as f32),
-                    ScaledPixels(step.rect.height as f32),
-                ),
-            )
-        })
-        .collect();
-
-    // Feeds a primitive to every later batch whose capture rect it touches.
-    fn feed(
-        hashers: &mut [FxHasher],
-        rects: &[Bounds<ScaledPixels>],
-        bounds: Bounds<ScaledPixels>,
-        bytes: &[u8],
-    ) {
-        for (hasher, rect) in hashers.iter_mut().zip(rects) {
-            if rect.intersects(&bounds) {
-                hasher.write(bytes);
-            }
-        }
-    }
-    fn instances<T>(
-        hashers: &mut [FxHasher],
-        rects: &[Bounds<ScaledPixels>],
-        items: &[T],
-        bounds: impl Fn(&T) -> Bounds<ScaledPixels>,
-    ) {
-        for item in items {
-            feed(hashers, rects, bounds(item), &bytes_after_order(item));
-        }
-    }
-
-    let mut next = 0;
-    for batch in scene.batches() {
-        let reading = reads(scene, &batch).is_some();
-        let (hashers, rects) = (&mut hashers[next..], &rects[next..]);
-        match batch {
-            PrimitiveBatch::Quads(range) => {
-                instances(hashers, rects, &scene.quads[range], |quad| quad.bounds)
-            }
-            PrimitiveBatch::Shadows(range) => {
-                instances(hashers, rects, &scene.shadows[range], |shadow| {
-                    shadow.bounds
-                })
-            }
-            PrimitiveBatch::Underlines(range) => {
-                instances(hashers, rects, &scene.underlines[range], |line| line.bounds)
-            }
-            PrimitiveBatch::MonochromeSprites { range, .. } => {
-                instances(hashers, rects, &scene.monochrome_sprites[range], |sprite| {
-                    sprite.bounds
-                })
-            }
-            PrimitiveBatch::SubpixelSprites { range, .. } => {
-                instances(hashers, rects, &scene.subpixel_sprites[range], |sprite| {
-                    sprite.bounds
-                })
-            }
-            PrimitiveBatch::PolychromeSprites { range, .. } => {
-                instances(hashers, rects, &scene.polychrome_sprites[range], |sprite| {
-                    sprite.bounds
-                })
-            }
-            PrimitiveBatch::NativeViews(range) => {
-                for view in &scene.native_views[range] {
-                    let hole = [view.bounds, view.content_mask.bounds];
-                    // SAFETY: bounds are plain `repr(C)` floats.
-                    feed(hashers, rects, view.bounds, unsafe {
-                        bytes_of_slice(&hole)
-                    });
-                }
-            }
-            PrimitiveBatch::Paths(range) => {
-                for path in &scene.paths[range] {
-                    hash_path(hashers, rects, path, scratch);
-                }
-            }
-            PrimitiveBatch::Backdrops(range) => {
-                let Some((own, later)) = hashers.split_first_mut() else {
-                    continue;
-                };
-                let hash = own.finish();
-                steps[next].hash = hash;
-                for backdrop in &scene.backdrops[range] {
-                    let mut bytes = bytes_after_order(backdrop);
-                    bytes.extend_from_slice(&hash.to_le_bytes());
-                    feed(later, &rects[1..], backdrop.reach_bounds(), &bytes);
-                }
-                next += 1;
-            }
-            // A custom material is fed as its uniforms and shader (which are all it draws from), after its own
-            // capture when it reads one.
-            PrimitiveBatch::CustomMaterials { shader, range } => {
-                let (own, hashers, rects) = match reading {
-                    true => {
-                        let Some((own, later)) = hashers.split_first_mut() else {
-                            continue;
-                        };
-                        let hash = own.finish();
-                        steps[next].hash = hash;
-                        next += 1;
-                        (hash, later, &rects[1..])
-                    }
-                    false => (0, hashers, rects),
-                };
-                for material in &scene.custom_materials[range] {
-                    let uniforms = MaterialUniforms::new(material, [0.0, 0.0], false);
-                    let mut bytes: SmallVec<[u8; 256]> = SmallVec::from_slice(uniforms.as_bytes());
-                    bytes.extend_from_slice(&shader.0.to_le_bytes());
-                    bytes.extend_from_slice(&own.to_le_bytes());
-                    feed(hashers, rects, material.reach_bounds(), &bytes);
-                }
-            }
-            // Surfaces are not drawn by this renderer; later kinds are fed when they are.
-            _ => {}
-        }
-    }
-}
-
-fn hash_path(
-    hashers: &mut [FxHasher],
-    rects: &[Bounds<ScaledPixels>],
-    path: &PaintedPath,
-    (paints, curves, tiles): &mut (Vec<PathPaint>, Vec<PathCurve>, Vec<PathTile>),
-) {
-    paints.clear();
-    curves.clear();
-    tiles.clear();
-    path.append_to(paints, curves, tiles);
-    let Some(paint) = paints.first() else {
-        return;
-    };
-    for (hasher, rect) in hashers.iter_mut().zip(rects) {
-        if rect.intersects(&paint.bounds) {
-            // SAFETY: the scene's GPU records are plain `repr(C)` data the renderer uploads as bytes too.
-            unsafe {
-                hasher.write(bytes_of_slice(paints));
-                hasher.write(bytes_of_slice(curves));
-                hasher.write(bytes_of_slice(tiles));
-            }
-        }
-    }
-}
-
-/// A GPU record's bytes after its leading draw order. Small records only, on the stack.
-fn bytes_after_order<T>(item: &T) -> SmallVec<[u8; 192]> {
-    // SAFETY: the scene's GPU records are plain `repr(C)` data the renderer uploads as bytes too; every one starts
-    // with its 4-byte draw order.
-    let bytes = unsafe { bytes_of_slice(std::slice::from_ref(item)) };
-    SmallVec::from_slice(bytes.get(4..).unwrap_or_default())
-}
-
-/// # Safety
-/// `T` must be plain data with no uninitialised bytes the GPU upload doesn't read either.
-unsafe fn bytes_of_slice<T>(items: &[T]) -> &[u8] {
-    // SAFETY: the caller's contract; the slice covers exactly `items`.
-    unsafe { std::slice::from_raw_parts(items.as_ptr().cast(), std::mem::size_of_val(items)) }
 }
 
 impl Resources {
@@ -957,7 +622,10 @@ impl Resources {
             uniforms,
             uniform_stride,
             uniform_slots,
-            pyramids: Vec::new(),
+            pyramids: PyramidCache::new(
+                PYRAMID_CACHE_BUDGET,
+                u64::from(shared.format.block_copy_size(None).unwrap_or(4)),
+            ),
             indirect: None,
         }
     }
@@ -982,32 +650,21 @@ impl Resources {
         }
         self.uniform_slots = slots.next_power_of_two();
         self.uniforms = Self::uniform_buffer(device, self.uniform_stride, self.uniform_slots);
-        for index in 0..self.pyramids.len() {
-            let texture = self.pyramids[index].texture.clone();
-            let held = self.pyramids[index].held;
-            self.pyramids[index] = self.pyramid(device, texture, held);
+        let binding = Binding {
+            layout: &self.layout,
+            sampler: &self.sampler,
+            uniforms: &self.uniforms,
+        };
+        for pyramid in self.pyramids.pyramids_mut() {
+            *pyramid = binding.pyramid(device, pyramid.texture.clone());
         }
         if let Some(indirect) = self.indirect.take() {
             self.indirect = Some(self.indirect_frame(device, indirect.texture));
         }
     }
 
-    /// Makes pyramid `index` big enough for `rect`, growing it in granules.
-    fn ensure_pyramid(&mut self, device: &wgpu::Device, index: usize, rect: PixelRect) {
-        let (width, height) = pyramid_extent(rect);
-        let fits = self.pyramids.get(index).is_some_and(|pyramid| {
-            pyramid.texture.width() >= width && pyramid.texture.height() >= height
-        });
-        if fits {
-            return;
-        }
-        let (width, height) = match self.pyramids.get(index) {
-            Some(pyramid) => (
-                width.max(pyramid.texture.width()),
-                height.max(pyramid.texture.height()),
-            ),
-            None => (width, height),
-        };
+    /// A pyramid texture of `extent` at level 0, with its views and groups.
+    fn new_pyramid(&self, device: &wgpu::Device, (width, height): (u32, u32)) -> Pyramid {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop_pyramid"),
             size: wgpu::Extent3d {
@@ -1024,64 +681,15 @@ impl Resources {
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let pyramid = self.pyramid(device, texture, None);
-        match self.pyramids.get_mut(index) {
-            Some(slot) => *slot = pyramid,
-            None => self.pyramids.push(pyramid),
-        }
+        self.binding().pyramid(device, texture)
     }
 
-    fn pyramid(
-        &self,
-        device: &wgpu::Device,
-        texture: wgpu::Texture,
-        held: Option<Held>,
-    ) -> Pyramid {
-        let view = |base_mip_level: u32, mip_level_count: Option<u32>| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("backdrop_pyramid_level"),
-                base_mip_level,
-                mip_level_count,
-                ..Default::default()
-            })
-        };
-        let material_group = self.group(device, &view(0, None));
-        let level_views = (1..=MAX_LEVELS).map(|level| view(level, Some(1))).collect();
-        let build_groups = (0..MAX_LEVELS)
-            .map(|level| self.group(device, &view(level, Some(1))))
-            .collect();
-        Pyramid {
-            texture,
-            level_views,
-            material_group,
-            build_groups,
-            held,
-        }
-    }
-
-    fn group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("backdrop_group"),
+    fn binding(&self) -> Binding<'_> {
+        Binding {
             layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniforms,
-                        offset: 0,
-                        size: NonZeroU64::new(std::mem::size_of::<CaptureParams>() as u64),
-                    }),
-                },
-            ],
-        })
+            sampler: &self.sampler,
+            uniforms: &self.uniforms,
+        }
     }
 
     /// Keeps an off-screen frame the size of the surface.
@@ -1113,7 +721,7 @@ impl Resources {
 
     fn indirect_frame(&self, device: &wgpu::Device, texture: wgpu::Texture) -> IndirectFrame {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let group = self.group(device, &view);
+        let group = self.binding().group(device, &view);
         IndirectFrame {
             texture,
             view,
@@ -1122,159 +730,65 @@ impl Resources {
     }
 }
 
+/// What every pyramid group binds beside its texture view.
+struct Binding<'a> {
+    layout: &'a wgpu::BindGroupLayout,
+    sampler: &'a wgpu::Sampler,
+    uniforms: &'a wgpu::Buffer,
+}
+
+impl Binding<'_> {
+    fn pyramid(&self, device: &wgpu::Device, texture: wgpu::Texture) -> Pyramid {
+        let view = |base_mip_level: u32, mip_level_count: Option<u32>| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("backdrop_pyramid_level"),
+                base_mip_level,
+                mip_level_count,
+                ..Default::default()
+            })
+        };
+        let material_group = self.group(device, &view(0, None));
+        let level_views = (1..=MAX_LEVELS).map(|level| view(level, Some(1))).collect();
+        let build_groups = (0..MAX_LEVELS)
+            .map(|level| self.group(device, &view(level, Some(1))))
+            .collect();
+        Pyramid {
+            texture,
+            level_views,
+            material_group,
+            build_groups,
+        }
+    }
+
+    fn group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("backdrop_group"),
+            layout: self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.uniforms,
+                        offset: 0,
+                        size: NonZeroU64::new(std::mem::size_of::<CaptureParams>() as u64),
+                    }),
+                },
+            ],
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, size};
-
-    fn reach(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
-        Bounds::new(
-            point(ScaledPixels(x), ScaledPixels(y)),
-            size(ScaledPixels(width), ScaledPixels(height)),
-        )
-    }
-
-    fn rect(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
-        PixelRect {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    #[test]
-    fn levels_cover_the_frost() {
-        // (name, frost in device pixels, levels built). The shader reads levels floor(lod) and floor(lod) + 1.
-        let rows = [
-            ("clear glass builds none", 0.0, 0),
-            ("under half a pixel builds none", 0.49, 0),
-            ("half a pixel reads levels 0 and 1", 0.5, 2),
-            ("the house frost at 1x", 18.0, 5),
-            ("the house frost at 3x", 54.0, 6),
-            ("a huge frost stops at the cap", 4000.0, MAX_LEVELS),
-        ];
-        for (name, frost, expected) in rows {
-            assert_eq!(levels_for(frost), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn the_capture_is_the_reach_on_screen() {
-        let frame = size(DevicePixels(400), DevicePixels(300));
-        // (name, reach, levels, capture). Add a row per rule.
-        let rows = [
-            (
-                "inside the frame, origin on the level grid",
-                reach(37.5, 21.0, 100.0, 50.0),
-                3,
-                Some(rect(32, 16, 106, 55)),
-            ),
-            (
-                "no levels: whole pixels only",
-                reach(37.5, 21.0, 100.0, 50.0),
-                0,
-                Some(rect(37, 21, 101, 50)),
-            ),
-            (
-                "clipped by the frame's edges",
-                reach(-20.0, 250.0, 100.0, 100.0),
-                2,
-                Some(rect(0, 248, 80, 52)),
-            ),
-            (
-                "off screen captures nothing",
-                reach(500.0, 10.0, 50.0, 50.0),
-                2,
-                None,
-            ),
-        ];
-        for (name, reach, levels, expected) in rows {
-            assert_eq!(capture_rect(reach, frame, levels), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_batch_reuses_its_pyramid_only_when_nothing_under_it_changed() {
-        let held = Held {
-            hash: 7,
-            rect: rect(0, 0, 64, 64),
-            levels: 4,
-        };
-        // (name, held, capture rect, levels, hash, action). One row per rule of `action`.
-        let rows = [
-            ("off screen skips", Some(held), None, 4, 7, Action::Skip),
-            (
-                "a first frame captures",
-                None,
-                Some(held.rect),
-                4,
-                7,
-                Action::Capture,
-            ),
-            (
-                "the same content reuses",
-                Some(held),
-                Some(held.rect),
-                4,
-                7,
-                Action::Reuse,
-            ),
-            (
-                "fewer levels reuse",
-                Some(held),
-                Some(held.rect),
-                2,
-                7,
-                Action::Reuse,
-            ),
-            (
-                "more levels capture",
-                Some(held),
-                Some(held.rect),
-                5,
-                7,
-                Action::Capture,
-            ),
-            (
-                "changed content captures",
-                Some(held),
-                Some(held.rect),
-                4,
-                8,
-                Action::Capture,
-            ),
-            (
-                "a moved rect captures",
-                Some(held),
-                Some(rect(16, 0, 64, 64)),
-                4,
-                7,
-                Action::Capture,
-            ),
-        ];
-        for (name, held, rect, levels, hash, expected) in rows {
-            assert_eq!(action(held, rect, levels, hash), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn pyramids_halve_exactly() {
-        // (name, capture, texture size). Every level of a granule-sized texture is half the one above.
-        let rows = [
-            (
-                "a small pane takes one granule",
-                rect(5, 5, 40, 30),
-                (128, 128),
-            ),
-            ("a 1080p frame", rect(0, 0, 1920, 1080), (1920, 1152)),
-        ];
-        for (name, capture, expected) in rows {
-            let extent = pyramid_extent(capture);
-            assert_eq!(extent, expected, "{name}");
-            assert_eq!(extent.0 % PYRAMID_GRANULE, 0, "{name}");
-        }
-    }
 
     #[test]
     fn capture_params_match_the_shader() {

@@ -32,6 +32,7 @@ use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 mod custom_material;
@@ -154,6 +155,9 @@ pub struct MetalRenderer {
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// Draws custom materials (the app's material shaders).
     custom_materials: custom_material::CustomMaterialRenderer,
+    /// The GPU time of the latest finished frame in nanoseconds, 0 once read: written by each frame's completion
+    /// handler, taken by the window's frame-time governor (patch 0156).
+    gpu_frame_nanos: Arc<AtomicU64>,
 }
 
 impl MetalRenderer {
@@ -423,6 +427,7 @@ impl MetalRenderer {
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
             custom_materials: Default::default(),
+            gpu_frame_nanos: Arc::default(),
         })
     }
 
@@ -589,13 +594,20 @@ impl MetalRenderer {
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let gpu_frame_nanos = self.gpu_frame_nanos.clone();
         let block = RcBlock::new(
-            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
                     frame_resources.take()
                 {
                     drop(atlas_frame);
                     instance_buffer_pool.lock().release(instance_buffer);
+                }
+                // SAFETY: Metal passes the command buffer that completed, alive for the call.
+                let command_buffer = unsafe { command_buffer.as_ref() };
+                let seconds = command_buffer.GPUEndTime() - command_buffer.GPUStartTime();
+                if seconds > 0. {
+                    gpu_frame_nanos.store((seconds * 1e9) as u64, Ordering::Relaxed);
                 }
             },
         );
@@ -779,7 +791,7 @@ impl MetalRenderer {
         bind_globals(&command_encoder, &viewport_size, &depth_scale);
 
         // Each pass segment a reading batch ends draws its own opaque quads (metal_backdrop.rs).
-        self.backdrops.start_frame(self.opaque);
+        self.start_backdrops(scene, viewport_size, !texture.isFramebufferOnly())?;
         let quads_below = backdrop::quads_below(&scene.quads, backdrop::next_read(scene, None));
         self.draw_opaque_quads(0..quads_below, instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
@@ -813,7 +825,6 @@ impl MetalRenderer {
                     );
                 command_encoder = self.draw_backdrops(
                     batch,
-                    read,
                     scene,
                     instance_bindings,
                     command_encoder,
@@ -882,18 +893,22 @@ impl MetalRenderer {
                 // A backdrop batch reads (above); only an empty one gets here, and draws nothing.
                 PrimitiveBatch::Backdrops(_) => {}
                 // Custom materials that don't read the backdrop.
-                PrimitiveBatch::CustomMaterials { shader, range } => self.custom_materials.draw(
-                    &command_encoder,
-                    scene,
-                    shader,
-                    range,
-                    MTLPixelFormat::BGRA8Unorm,
-                    [
-                        i32::from(viewport_size.width) as f32,
-                        i32::from(viewport_size.height) as f32,
-                    ],
-                    None,
-                ),
+                PrimitiveBatch::CustomMaterials { shader, range } => {
+                    self.custom_materials.draw(
+                        &command_encoder,
+                        scene,
+                        shader,
+                        range,
+                        MTLPixelFormat::BGRA8Unorm,
+                        [
+                            i32::from(viewport_size.width) as f32,
+                            i32::from(viewport_size.height) as f32,
+                        ],
+                        None,
+                    );
+                    // A custom material binds its uniforms at the globals' slot: later batches need them back.
+                    bind_globals(&command_encoder, &viewport_size, &depth_scale);
+                }
                 // Kinds newer than this renderer draw nothing.
                 _ => {}
             }

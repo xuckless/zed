@@ -27,6 +27,7 @@ use crate::*;
 mod backdrop_plan;
 mod custom_material;
 mod directx_backdrop;
+mod gpu_timer;
 pub(crate) mod native_view_host;
 mod native_view_surface;
 pub(crate) mod native_view_tree;
@@ -103,6 +104,8 @@ struct DirectXRenderPipelines {
     backdrops: directx_backdrop::BackdropPipelines,
     /// Custom materials (the app's material shaders, patch 0154), compiled on the device these pipelines belong to.
     custom_materials: custom_material::CustomMaterialRenderer,
+    /// Times each frame on the GPU for the window's frame-time governor (patch 0156).
+    gpu_timer: Option<gpu_timer::GpuTimer>,
 }
 
 struct DirectXGlobalElements {
@@ -437,7 +440,17 @@ impl DirectXRenderer {
             self.draw_opaque_quads(opaque_quad_limit)?;
         }
 
-        let mut behind = directx_backdrop::Behind::new(scene, [self.width, self.height], opaque);
+        if let (Some(devices), Some(timer)) = (&self.devices, &self.pipelines.gpu_timer) {
+            timer.begin(&devices.device_context);
+        }
+        if let Some(devices) = &self.devices {
+            self.pipelines.backdrops.start_frame(
+                &devices.device,
+                scene,
+                [self.width, self.height],
+                opaque,
+            )?;
+        }
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
@@ -480,18 +493,15 @@ impl DirectXRenderer {
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range.clone()]),
                 PrimitiveBatch::NativeViews(range) => self.draw_native_view_holes(range.clone()),
-                PrimitiveBatch::Backdrops(range) => self.draw_backdrops(
-                    scene,
-                    range.clone(),
-                    quad_depth(quad_cursor, depth_scale),
-                    &behind,
-                ),
-                PrimitiveBatch::CustomMaterials { .. } => self.draw_custom_materials(
-                    scene,
-                    &batch,
-                    quad_depth(quad_cursor, depth_scale),
-                    &behind,
-                ),
+                // A batch that reads the backdrop: backdrops, and custom materials whose shader reads it.
+                PrimitiveBatch::Backdrops(_) | PrimitiveBatch::CustomMaterials { .. }
+                    if gpui::backdrop_plan::reads(scene, &batch) =>
+                {
+                    self.draw_reading(scene, &batch, quad_depth(quad_cursor, depth_scale))
+                }
+                PrimitiveBatch::CustomMaterials { shader, range } => {
+                    self.draw_custom_materials(scene, *shader, range.clone())
+                }
                 // Kinds newer than this renderer draw nothing.
                 _ => Ok(()),
             }
@@ -509,7 +519,9 @@ impl DirectXRenderer {
                     scene.surfaces.len(),
                 )
             })?;
-            behind.add(scene, &batch, &mut self.pipelines.backdrops.paths);
+        }
+        if let (Some(devices), Some(timer)) = (&self.devices, &self.pipelines.gpu_timer) {
+            timer.end(&devices.device_context);
         }
         self.discard_depth_buffer();
         Ok(())
@@ -1095,6 +1107,7 @@ impl DirectXRenderPipelines {
             native_view_holes,
             backdrops,
             custom_materials: Default::default(),
+            gpu_timer: gpu_timer::GpuTimer::new(device).log_err(),
         })
     }
 }

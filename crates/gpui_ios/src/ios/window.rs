@@ -1449,6 +1449,14 @@ impl PlatformWindow for IosWindow {
         self.renderer.lock().gpu_tier()
     }
 
+    fn needs_redraw(&self) -> bool {
+        self.renderer.lock().needs_redraw()
+    }
+
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.renderer.lock().gpu_frame_time()
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         // iOS handles IME positioning automatically
     }

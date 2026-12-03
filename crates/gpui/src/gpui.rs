@@ -31,6 +31,8 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+/// Planning backdrop captures and keeping their pyramids, for the renderers (patch 0156).
+pub mod backdrop_plan;
 mod bounds_tree;
 mod color;
 mod element;

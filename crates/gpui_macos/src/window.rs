@@ -2355,6 +2355,14 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.gpu_tier()
     }
 
+    fn needs_redraw(&self) -> bool {
+        self.0.lock().renderer.needs_redraw()
+    }
+
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.0.lock().renderer.gpu_frame_time()
+    }
+
     fn debug_state(&self) -> serde_json::Value {
         let state = self.0.lock();
         let window = state.native_window();

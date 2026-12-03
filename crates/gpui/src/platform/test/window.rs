@@ -73,6 +73,7 @@ pub(crate) struct TestWindowState {
     start_external_drag_result: bool,
     pub(crate) a11y: super::a11y::TestA11y,
     gpu_tier: GpuTier,
+    gpu_frame_time: Option<std::time::Duration>,
     backdrops: Vec<PaintBackdrop>,
     custom_materials: Vec<PaintCustomMaterial>,
 }
@@ -142,6 +143,7 @@ impl TestWindow {
             virtual_keyboard_requests: 0,
             haptics: Vec::new(),
             gpu_tier: GpuTier::None,
+            gpu_frame_time: None,
             backdrops: Vec::new(),
             custom_materials: Vec::new(),
             virtual_keyboard_dismissals: 0,
@@ -263,6 +265,12 @@ impl TestWindow {
     /// Makes the window report `gpu_tier` from the next draw on, as a renderer that draws backdrops would.
     pub fn set_gpu_tier(&self, gpu_tier: GpuTier) {
         self.0.lock().gpu_tier = gpu_tier;
+    }
+
+    /// Makes the window report `gpu_frame_time` for every frame from the next draw on, as a renderer timing its
+    /// frames would.
+    pub fn set_gpu_frame_time(&self, gpu_frame_time: Option<std::time::Duration>) {
+        self.0.lock().gpu_frame_time = gpu_frame_time;
     }
 
     /// The backdrop materials in the last frame drawn, in drawing order. Solid ones are quads, so never here.
@@ -847,6 +855,10 @@ impl PlatformWindow for TestWindow {
 
     fn gpu_tier(&self) -> GpuTier {
         self.0.lock().gpu_tier
+    }
+
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.0.lock().gpu_frame_time
     }
 
     fn window_decorations(&self) -> Decorations {

@@ -1231,6 +1231,10 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_tier()
     }
 
+    fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.inner.state.borrow().renderer.gpu_frame_time()
+    }
+
     /// Puts the IME mirror on the caret, so a desktop IME's candidate window
     /// opens there (Flutter's `placeElement`). Not mid-composition (Flutter's
     /// `updateElementPlacement`: moving a composing element disturbs the IME),

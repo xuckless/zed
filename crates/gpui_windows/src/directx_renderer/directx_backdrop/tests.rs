@@ -11,7 +11,6 @@ use gpui::{
     BackdropMaterial, Background, ContentMask, CornerShape, Corners, Edges, MaterialTier, Quad,
     point, size,
 };
-use windows::Win32::Foundation::S_OK;
 
 const RED: Hsla = hsla(0., 1., 0.5, 1.);
 const YELLOW: Hsla = hsla(1. / 6., 1., 0.5, 1.);
@@ -173,28 +172,27 @@ fn an_unchanged_backdrop_reuses_its_pyramid() -> Result<()> {
         scene.finish();
         scene
     };
-    let built = |renderer: &DirectXRenderer| {
-        renderer
-            .pipelines
-            .backdrops
-            .pyramids
-            .first()
-            .and_then(|p| p.built)
+    let actions = |renderer: &DirectXRenderer| -> Vec<Action> {
+        let regions = &renderer.pipelines.backdrops.regions;
+        regions.iter().map(|region| region.action).collect()
     };
     let first = renderer.render_to_image(&scene_with(RED), WindowBackgroundAppearance::Opaque)?;
-    let first_key = built(&renderer);
+    let first_actions = actions(&renderer);
     let again = renderer.render_to_image(&scene_with(RED), WindowBackgroundAppearance::Opaque)?;
-    let again_key = built(&renderer);
+    let again_actions = actions(&renderer);
     renderer.render_to_image(&scene_with(GREEN), WindowBackgroundAppearance::Opaque)?;
-    let changed_key = built(&renderer);
+    let changed_actions = actions(&renderer);
     // (name, holds).
     let rows = [
-        ("the first frame builds a pyramid", first_key.is_some()),
-        ("the same scene keeps its key", again_key == first_key),
+        (
+            "the first frame builds a pyramid",
+            first_actions == [Action::Capture],
+        ),
+        ("the same scene reuses it", again_actions == [Action::Reuse]),
         ("and draws the same", again == first),
         (
             "a change behind the glass builds again",
-            changed_key != first_key,
+            changed_actions == [Action::Capture],
         ),
     ];
     for (name, holds) in rows {
@@ -203,8 +201,45 @@ fn an_unchanged_backdrop_reuses_its_pyramid() -> Result<()> {
     Ok(())
 }
 
-/// A backdrop batch wholly off the target captures nothing and takes no pyramid slot, so a later batch still finds
-/// its own.
+/// Patch 0156's plan on Direct3D 11, as wgpu's and Metal's `regions_reuse_pyramids_across_batches_and_frames`:
+/// far-apart panes of a batch capture a rect each and reuse them all in an unchanged frame, which draws the same.
+#[test]
+fn far_apart_panes_capture_a_rect_each_and_reuse_them() -> Result<()> {
+    const SIZE: [u32; 2] = [1280, 960];
+    let mut renderer = renderer(SIZE)?;
+    let mut scene = Scene::default();
+    stripes(&mut scene, SIZE);
+    for [x, y] in [[20., 20.], [1160., 20.], [20., 880.], [1160., 880.]] {
+        scene.insert_primitive(glass([x, y, 100., 60.], BackdropMaterial::glass(), SIZE));
+    }
+    scene.finish();
+    let actions = |renderer: &DirectXRenderer| -> Vec<Action> {
+        let regions = &renderer.pipelines.backdrops.regions;
+        regions.iter().map(|region| region.action).collect()
+    };
+    let first = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+    let first_actions = actions(&renderer);
+    let again = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+    // (name, holds).
+    let rows = [
+        (
+            "each pane captures its own rect",
+            first_actions == [Action::Capture; 4],
+        ),
+        (
+            "an unchanged frame reuses them all",
+            actions(&renderer) == [Action::Reuse; 4],
+        ),
+        ("and draws the same", again == first),
+    ];
+    for (name, holds) in rows {
+        anyhow::ensure!(holds, "{name}");
+    }
+    Ok(())
+}
+
+/// A backdrop batch wholly off the target captures nothing and takes no pyramid, so a later batch still finds its
+/// own.
 #[test]
 fn an_off_screen_batch_leaves_no_gap_in_the_pyramids() -> Result<()> {
     const SIZE: [u32; 2] = [256, 160];
@@ -240,8 +275,8 @@ fn an_off_screen_batch_leaves_no_gap_in_the_pyramids() -> Result<()> {
         ("the scene has two backdrop batches", batches == 2),
         ("the frame draws", drawn.is_ok()),
         (
-            "the on-screen batch has the first pyramid",
-            renderer.pipelines.backdrops.pyramids.len() == 1,
+            "only the on-screen batch captures",
+            renderer.pipelines.backdrops.regions.len() == 1,
         ),
     ];
     for (name, holds) in rows {
@@ -370,25 +405,12 @@ impl GpuTimer {
     }
 }
 
-/// A query's data once the GPU has it. `GetData` returns `S_FALSE` until then, which the `windows` crate's wrapper
-/// reports as success, so this calls the method through its vtable for the raw `HRESULT`.
+/// A query's data once the GPU has it.
 fn wait_for<T: Default>(context: &ID3D11DeviceContext, query: &ID3D11Query) -> Result<T> {
-    let mut data = T::default();
     loop {
-        // SAFETY: `data` is a live `T` of the size passed, the layout the query kind returns; both interfaces are live.
-        let result = unsafe {
-            (Interface::vtable(context).GetData)(
-                Interface::as_raw(context),
-                Interface::as_raw(query),
-                (&mut data as *mut T).cast(),
-                std::mem::size_of::<T>() as u32,
-                0,
-            )
-        };
-        if result == S_OK {
+        if let Some(data) = super::super::gpu_timer::query_data(context, query, 0)? {
             return Ok(data);
         }
-        result.ok()?;
         std::thread::yield_now();
     }
 }

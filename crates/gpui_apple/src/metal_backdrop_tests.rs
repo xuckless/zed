@@ -1,6 +1,8 @@
 use super::*;
 use gpui::{BackdropMaterial, ContentMask, CornerShape, Corners, Hsla, MaterialTier, hsla};
-use gpui::{PrimitiveBatch, material_goldens};
+use gpui::{
+    Bounds, PaintCustomMaterial, PrimitiveBatch, ScaledPixels, material_goldens, point, size,
+};
 use image::RgbaImage;
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -74,193 +76,10 @@ fn opaque_prepass_segments_end_at_each_backdrop() {
 }
 
 #[test]
-fn a_batch_captures_only_what_it_reads() {
-    let target = size(DevicePixels(400), DevicePixels(300));
-    let frosted = |bounds| backdrop(bounds, MaterialTier::Full, BackdropMaterial::frosted(10.));
-    let rect = |x, y, w, h| {
-        Some(Bounds::new(
-            point(DevicePixels(x), DevicePixels(y)),
-            size(DevicePixels(w), DevicePixels(h)),
-        ))
-    };
-    let clipped = PaintBackdrop {
-        content_mask: ContentMask {
-            bounds: px(100., 100., 20., 100.),
-        },
-        ..frosted(px(100., 100., 100., 100.))
-    };
-    // (name, batch, pyramid levels, expected capture): bounds (clipped by the mask) + reach (frost + depth + gap),
-    // rounded out, the origin on the grid of the deepest level.
-    let rows = [
-        (
-            "bounds grown by the reach",
-            vec![frosted(px(100., 100., 50., 40.))],
-            0,
-            rect(90, 90, 70, 60),
-        ),
-        (
-            "fractional bounds round out",
-            vec![frosted(px(100.5, 100.5, 50., 40.))],
-            0,
-            rect(90, 90, 71, 61),
-        ),
-        (
-            "the origin snaps to the deepest level's grid",
-            vec![frosted(px(100., 100., 50., 40.))],
-            4,
-            rect(80, 80, 80, 70),
-        ),
-        (
-            "clipped to the target",
-            vec![frosted(px(-20., 280., 50., 40.))],
-            4,
-            rect(0, 256, 40, 44),
-        ),
-        (
-            "a mask clips what is drawn, so what is read",
-            vec![clipped],
-            0,
-            rect(90, 90, 40, 120),
-        ),
-        (
-            "a batch reads the union of its backdrops",
-            vec![
-                frosted(px(10., 10., 20., 20.)),
-                frosted(px(100., 50., 20., 20.)),
-            ],
-            0,
-            rect(0, 0, 130, 80),
-        ),
-        (
-            "off screen reads nothing",
-            vec![frosted(px(500., 10., 20., 20.))],
-            0,
-            None,
-        ),
-        ("an empty batch reads nothing", vec![], 0, None),
-    ];
-    for (name, batch, levels, expected) in rows {
-        let rect =
-            read(&batch, backdrop_read).and_then(|read| capture_rect(read.area, target, levels));
-        assert_eq!(rect, expected, "{name}");
-    }
-}
-
-#[test]
-fn the_pyramid_is_as_deep_as_the_widest_frost_reads() {
-    // (name, widest frost in device px, levels built): the shader mixes floor(lod) and floor(lod) + 1, lod =
-    // log2(frost) - 0.9 clamped below the count built.
-    let rows = [
-        ("clear builds no level", 0., 0),
-        ("a hairline of frost reads levels 0 and 1", 1., 2),
-        ("frost 12 reads levels 2 and 3", 12., 4),
-        ("frost 18 reads levels 3 and 4", 18., 5),
-        ("frost 36 (18 at scale 2) reads levels 4 and 5", 36., 6),
-        ("wide frost stops at the deepest level", 4000., 7),
-    ];
-    for (name, frost, expected) in rows {
-        assert_eq!(levels_for(frost), expected, "{name}");
-    }
-}
-
-#[test]
-fn the_pyramid_grows_in_whole_grains() {
-    let s = |w, h| size(DevicePixels(w), DevicePixels(h));
-    let rows = [
-        ("one pixel", s(1, 1), s(128, 128)),
-        ("exactly a grain", s(128, 256), s(128, 256)),
-        ("just over", s(129, 257), s(256, 384)),
-    ];
-    for (name, content, expected) in rows {
-        assert_eq!(pyramid_size(content), expected, "{name}");
-    }
-}
-
-#[test]
 fn the_shader_reads_the_rust_layouts() {
     // material.metal's BackdropInstance and scene.h's BackdropUniforms.
     assert_eq!(mem::size_of::<PaintBackdrop>(), 152);
     assert_eq!(mem::size_of::<BackdropUniforms>(), 36);
-}
-
-#[test]
-fn a_batch_reuses_its_pyramid_while_nothing_under_it_changes() {
-    let captured = Bounds::new(
-        point(DevicePixels(10), DevicePixels(10)),
-        size(DevicePixels(20), DevicePixels(20)),
-    );
-    let rect = Some(captured);
-    use Capture::*;
-    // (name, capture rect, key of what is under it now, what the batch's pyramid holds, target readable) → plan
-    let rows = [
-        (
-            "off screen draws nothing",
-            None,
-            Some(7),
-            Some(Kept(7)),
-            true,
-            Plan::Skip,
-        ),
-        (
-            "unchanged: reuse, no split",
-            rect,
-            Some(7),
-            Some(Kept(7)),
-            true,
-            Plan::Reuse,
-        ),
-        (
-            "unchanged on an unreadable drawable: reuse",
-            rect,
-            Some(7),
-            Some(Kept(7)),
-            false,
-            Plan::Reuse,
-        ),
-        (
-            "changed: capture",
-            rect,
-            Some(8),
-            Some(Kept(7)),
-            true,
-            Plan::Capture(captured),
-        ),
-        (
-            "first frame: capture",
-            rect,
-            Some(7),
-            None,
-            true,
-            Plan::Capture(captured),
-        ),
-        (
-            "unkeyable (video, paths): capture",
-            rect,
-            None,
-            Some(Kept(7)),
-            true,
-            Plan::Capture(captured),
-        ),
-        (
-            "a stale pyramid: capture",
-            rect,
-            Some(7),
-            Some(Stale),
-            true,
-            Plan::Capture(captured),
-        ),
-        (
-            "changed on an unreadable drawable: wait a frame",
-            rect,
-            Some(8),
-            Some(Kept(7)),
-            false,
-            Plan::Skip,
-        ),
-    ];
-    for (name, rect, key, kept, readable, expected) in rows {
-        assert_eq!(plan(rect, key, kept, readable), expected, "{name}");
-    }
 }
 
 #[test]
@@ -279,32 +98,154 @@ fn a_kept_pyramid_follows_what_is_under_it() {
         let image = renderer
             .render_scene_to_image(scene, size(DevicePixels(SIZE), DevicePixels(SIZE)))
             .expect("rendered");
-        let kept = renderer.backdrops.batches[0]
-            .as_ref()
-            .map(|batch| batch.capture);
-        (at(&image, 80, 80), kept)
+        let actions: Vec<Action> = renderer
+            .backdrops
+            .regions
+            .iter()
+            .map(|r| r.action)
+            .collect();
+        (at(&image, 80, 80), actions)
     };
     let (grey, red) = (hsla(0., 0., 0.5, 1.), hsla(0., 0.8, 0.5, 1.));
-    let (first, first_kept) = draw(&frame(grey, 0.));
-    let (moved, moved_kept) = draw(&frame(grey, 150.));
-    let (reddened, reddened_kept) = draw(&frame(red, 150.));
-    assert!(
-        matches!(first_kept, Some(Capture::Kept(_))),
-        "a keyed capture is kept"
+    let (first, first_actions) = draw(&frame(grey, 0.));
+    let (moved, moved_actions) = draw(&frame(grey, 150.));
+    let (reddened, reddened_actions) = draw(&frame(red, 150.));
+    assert_eq!(first_actions, [Action::Capture], "a first frame captures");
+    assert_eq!(
+        moved, first,
+        "a change outside what it reads draws the same"
     );
     assert_eq!(
-        (moved, moved_kept),
-        (first, first_kept),
+        moved_actions,
+        [Action::Reuse],
         "a change outside what it reads keeps the pyramid"
     );
-    assert_ne!(
-        reddened_kept, first_kept,
+    assert_eq!(
+        reddened_actions,
+        [Action::Capture],
         "a change under it captures again"
     );
     assert!(
         reddened[0] > 0.85 && reddened[1] < 0.15,
         "and draws what is under it now"
     );
+}
+
+/// Patch 0156's plan on Metal, as wgpu's `regions_reuse_pyramids_across_batches_and_frames`: far-apart panes capture
+/// a rect each, batches that trade places reuse their pyramids, a batch beside an untouched capture joins it; every
+/// frame draws what a fresh renderer draws.
+#[test]
+fn regions_reuse_pyramids_across_batches_and_frames() {
+    let frame = size(DevicePixels(1280), DevicePixels(960));
+    let stripes = |scene: &mut Scene| {
+        scene.insert_primitive(quad(0, px(0., 0., 1280., 960.), hsla(0., 0.8, 0.5, 1.)));
+        for i in 0..64 {
+            scene.insert_primitive(quad(
+                0,
+                px(i as f32 * 20., 0., 10., 960.),
+                hsla(0.6, 0.8, 0.5, 1.),
+            ));
+        }
+    };
+    let glass = |x: f32, y: f32| {
+        backdrop(
+            px(x, y, 100., 60.),
+            MaterialTier::Full,
+            BackdropMaterial::glass(),
+        )
+    };
+    let far_apart = || {
+        let mut scene = Scene::default();
+        stripes(&mut scene);
+        for (x, y) in [(20., 20.), (1160., 20.), (20., 880.), (1160., 880.)] {
+            scene.insert_primitive(glass(x, y));
+        }
+        scene.finish();
+        scene
+    };
+    // A custom material that reads the backdrop at `custom`, the house glass at `pane`: two reading batches.
+    let pair = |custom: (f32, f32), pane: (f32, f32)| {
+        let mut scene = Scene::default();
+        stripes(&mut scene);
+        let shader = scene
+            .material_shaders
+            .register(
+                "// material prelude 1
+fn material(i: MaterialInput) -> vec4<f32> {
+    return vec4<f32>(backdrop(i.local, 18.), 1.);
+}
+",
+            )
+            .expect("a valid shader");
+        scene.insert_primitive(PaintCustomMaterial {
+            order: 0,
+            tier: MaterialTier::Full,
+            corner_shape: CornerShape::Circular,
+            bounds: px(custom.0, custom.1, 100., 60.),
+            content_mask: ContentMask {
+                bounds: px(0., 0., 1e4, 1e4),
+            },
+            corner_radii: Corners::all(ScaledPixels(16.)),
+            material: gpui::CustomMaterial::new(shader, hsla(0., 0., 0., 1.)).reach(28.),
+            time: 0.,
+            scale: 1.,
+        });
+        scene.insert_primitive(glass(pane.0, pane.1));
+        scene.finish();
+        scene
+    };
+    let (left, right, beside) = ((40., 40.), (1100., 820.), (180., 40.));
+    use Action::{Capture, Reuse};
+    // (row name, scene, each region's action). Frames run in order on one renderer.
+    let rows = [
+        (
+            "far-apart panes capture a rect each",
+            far_apart(),
+            vec![Capture; 4],
+        ),
+        (
+            "an unchanged frame reuses every rect",
+            far_apart(),
+            vec![Reuse; 4],
+        ),
+        (
+            "two far-apart reading batches capture",
+            pair(left, right),
+            vec![Capture, Capture],
+        ),
+        (
+            "the batches trade places and reuse both",
+            pair(right, left),
+            vec![Reuse, Reuse],
+        ),
+        (
+            "a batch beside an untouched capture joins it",
+            pair(left, beside),
+            vec![Capture],
+        ),
+    ];
+    let mut renderer = MetalRenderer::new_headless(Default::default()).expect("a Metal device");
+    let mut failed = Vec::new();
+    for (name, scene, expected) in rows {
+        let image = renderer
+            .render_scene_to_image(&scene, frame)
+            .expect("rendered");
+        let actions: Vec<Action> = renderer
+            .backdrops
+            .regions
+            .iter()
+            .map(|r| r.action)
+            .collect();
+        let fresh = MetalRenderer::new_headless(Default::default())
+            .expect("a Metal device")
+            .render_scene_to_image(&scene, frame)
+            .expect("rendered");
+        let diff = material_goldens::golden_diff(&image, &fresh);
+        if actions != expected || diff.max_delta_e >= 0.5 {
+            failed.push(format!("{name}: {actions:?}, {diff:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 // Render rows: a scene drawn headless, read back. The backdrop is black and white stripes (or flat colour) behind a

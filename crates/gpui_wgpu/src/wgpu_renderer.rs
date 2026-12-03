@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 mod backdrop;
 mod custom_material;
+mod gpu_timer;
 mod native_view_hole;
 pub use native_view_hole::{NativeViewSupport, NativeViewsUnsupported};
 
@@ -259,6 +260,9 @@ struct WgpuRendererCore {
     backdrops: backdrop::BackdropRenderer,
     /// Draws custom materials, the app's material shaders (patch 0154).
     custom_materials: custom_material::CustomMaterialRenderer,
+    /// Times each frame on the GPU for the window's frame-time governor (patch 0156); `None` without timestamp
+    /// queries.
+    gpu_timer: Option<gpu_timer::GpuTimer>,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -1173,6 +1177,12 @@ impl WgpuRenderer {
             })
     }
 
+    /// How long the GPU took for the latest frames it finished since the last call (the slowest of them), for the
+    /// window's frame-time governor. `None` without timestamp queries (GL, WebGL2) or before a frame finishes.
+    pub fn gpu_frame_time(&self) -> Option<std::time::Duration> {
+        self.core()?.gpu_timer.as_ref()?.take()
+    }
+
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1394,6 +1404,7 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let gpu_timer = gpu_timer::GpuTimer::new(&device, &queue);
 
         Self {
             resources: WgpuResources {
@@ -1422,6 +1433,7 @@ impl WgpuRendererCore {
             native_view_hole_inset: ScaledPixels(0.),
             backdrops: backdrop::BackdropRenderer::default(),
             custom_materials: custom_material::CustomMaterialRenderer::default(),
+            gpu_timer,
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1588,6 +1600,10 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.begin(&mut encoder);
+        }
+
         // A frame whose backdrops capture from a surface that can't be copied is drawn off screen.
         let frame_view = self.backdrops.indirect_view().unwrap_or(target.view);
         {
@@ -1633,7 +1649,7 @@ impl WgpuRendererCore {
                 // backdrop) is a step: the pass ends there for its capture and resumes. Nothing drawn after it is
                 // behind a prepass quad (the prepass stopped at the first capture), so the resumed pass starts its
                 // depth over.
-                let step = backdrop::reads(scene, &batch).map(|_| {
+                let step = gpui::backdrop_plan::reads(scene, &batch).then(|| {
                     backdrop_step += 1;
                     backdrop_step - 1
                 });
@@ -1751,14 +1767,31 @@ impl WgpuRendererCore {
                             premultiplied_alpha: self.resources.pipelines.premultiplied_alpha,
                             pyramid_layout: self.backdrops.pyramid_layout(),
                         };
-                        self.custom_materials.draw(
-                            &mut pass,
-                            scene,
-                            shader,
-                            range,
-                            &material_target,
-                            step.and_then(|step| self.backdrops.pyramid(step)),
-                        );
+                        // A batch that reads the backdrop draws a run at a time, each from its region's pyramid.
+                        match step {
+                            Some(step) => {
+                                for (elements, group, offset) in self.backdrops.runs(step) {
+                                    self.custom_materials.draw(
+                                        &mut pass,
+                                        scene,
+                                        shader,
+                                        range.start + elements.start..range.start + elements.end,
+                                        &material_target,
+                                        Some((group, offset)),
+                                    );
+                                }
+                            }
+                            None => self.custom_materials.draw(
+                                &mut pass,
+                                scene,
+                                shader,
+                                range,
+                                &material_target,
+                                None,
+                            ),
+                        }
+                        // Custom materials bind their uniforms as group 0: later batches of the pass bind the globals.
+                        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
                     }
                     // Kinds newer than this renderer draw nothing.
                     _ => {}
@@ -1766,11 +1799,17 @@ impl WgpuRendererCore {
             }
         }
         self.backdrops.blit(&mut encoder, target.view);
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.end(&mut encoder);
+        }
 
         let submission = self
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        if let Some(timer) = &self.gpu_timer {
+            timer.submitted();
+        }
         Ok(submission)
     }
 

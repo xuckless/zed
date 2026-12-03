@@ -47,6 +47,7 @@ objc2-core-text = { workspace = true, optional = true, features = ["CTParagraphS
 objc2-core-video = { workspace = true, features = ["CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
+    "objc2-core-foundation",
     "block2",
     "dispatch2",
     "MTLAllocation",
