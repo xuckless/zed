@@ -13,7 +13,7 @@ use windows::Win32::{
     },
 };
 
-use super::{DirectXResources, RENDER_TARGET_FORMAT};
+use super::{DirectXResources, hdr_output};
 use crate::native_views::{PresentStep, Showing, present_step};
 
 /// What GPUI's own visual shows (`Showing`, with the surface).
@@ -92,7 +92,7 @@ impl Presenting {
                             let surface = comp_device.CreateSurface(
                                 width,
                                 height,
-                                RENDER_TARGET_FORMAT,
+                                hdr_output::format(resources.output),
                                 DXGI_ALPHA_MODE_PREMULTIPLIED,
                             )?;
                             comp_visual.SetContent(&surface)?;
@@ -121,12 +121,11 @@ fn copy(
     context: &ID3D11DeviceContext,
 ) -> Result<()> {
     let render_target = resources
-        .render_target
-        .as_ref()
+        .presented_texture()
         .context("missing render target")?;
     let mut offset = POINT::default();
     // SAFETY: a whole-surface update (no rect) is filled entirely by the copy of a back buffer of the surface's
-    // size; both textures are on GPUI's device and share RENDER_TARGET_FORMAT.
+    // size; both textures are on GPUI's device and share the swap chain's format (patch 0163).
     unsafe {
         let texture: ID3D11Texture2D = surface.BeginDraw(None, &mut offset)?;
         context.CopySubresourceRegion(

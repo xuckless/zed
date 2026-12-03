@@ -22,9 +22,11 @@ pub(in crate::directx_renderer) fn renderer(target: [u32; 2]) -> Result<DirectXR
     let devices = DirectXRendererDevices::new(&directx_devices, false)?;
     let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
     // A composition swap chain needs no window, and this one is never presented.
-    let resources = DirectXResources::new(&devices, target[0], target[1], HWND::default(), false)?;
+    let output = hdr_plan::Output::Standard;
+    let resources =
+        DirectXResources::new(&devices, target[0], target[1], HWND::default(), false, output)?;
     let globals = DirectXGlobalElements::new(&devices.device)?;
-    let pipelines = DirectXRenderPipelines::new(&devices.device)?;
+    let pipelines = DirectXRenderPipelines::new(&devices.device, hdr_output::format(output))?;
     Ok(DirectXRenderer {
         hwnd: HWND::default(),
         atlas,
@@ -37,6 +39,8 @@ pub(in crate::directx_renderer) fn renderer(target: [u32; 2]) -> Result<DirectXR
         font_info: DirectXRenderer::get_font_info(),
         width: target[0],
         height: target[1],
+        output,
+        display: std::cell::Cell::new(None),
         skip_draws: false,
     })
 }

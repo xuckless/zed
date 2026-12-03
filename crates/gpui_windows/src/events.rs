@@ -1195,6 +1195,8 @@ impl WindowsWindowInner {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                // Another monitor, or HDR turned on or off: an HDR window reads its display levels again.
+                this.state.renderer.borrow().refresh_display();
                 if let Some(mut callback) = this.state.callbacks.display_changed.take() {
                     callback();
                     this.state.callbacks.display_changed.set(Some(callback));
@@ -1456,6 +1458,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // The SDR brightness slider moves an HDR window's SDR white. A draw in progress (a message pumped mid-draw)
+        // holds the renderer: the next settings change reads the levels then.
+        if let Ok(renderer) = self.state.renderer.try_borrow() {
+            renderer.refresh_display();
+        }
         if wparam.0 != 0 {
             self.state.click_state.system_update(wparam.0);
             self.state.border_offset.update(handle).log_err();

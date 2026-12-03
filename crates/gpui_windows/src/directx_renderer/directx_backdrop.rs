@@ -71,7 +71,7 @@ struct BackdropParams {
 }
 
 impl BackdropPipelines {
-    pub(super) fn new(device: &ID3D11Device) -> Result<Self> {
+    pub(super) fn new(device: &ID3D11Device, format: DXGI_FORMAT) -> Result<Self> {
         let pyramid_vertex = {
             let raw_shader =
                 RawShaderBytes::new(ShaderModule::BackdropPyramid, ShaderTarget::Vertex)?;
@@ -95,8 +95,11 @@ impl BackdropPipelines {
             pyramid_blend: create_opaque_blend_state(device)?,
             params: create_constant_buffer::<BackdropParams>(device)?,
             plan: BackdropPlan::default(),
-            // B8G8R8A8: four bytes a texel.
-            pyramids: PyramidCache::new(PYRAMID_CACHE_BUDGET, 4),
+            // B8G8R8A8: four bytes a texel; an scRGB window's R16G16B16A16_FLOAT eight (patch 0163).
+            pyramids: PyramidCache::new(
+                PYRAMID_CACHE_BUDGET,
+                if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 },
+            ),
             regions: Vec::new(),
             next: 0,
         })
@@ -123,6 +126,7 @@ impl BackdropPipelines {
         scene: &Scene,
         target: [u32; 2],
         opaque: bool,
+        format: DXGI_FORMAT,
     ) -> Result<()> {
         self.next = 0;
         self.regions.clear();
@@ -141,7 +145,7 @@ impl BackdropPipelines {
                 Acquired::Reuse(entry) => (entry, Action::Reuse),
                 Acquired::Capture(entry) => (entry, Action::Capture),
                 Acquired::Allocate(extent) => {
-                    let pyramid = Pyramid::new(device, [extent.0, extent.1])?;
+                    let pyramid = Pyramid::new(device, [extent.0, extent.1], format)?;
                     (
                         self.pyramids.insert(pyramid, extent, region),
                         Action::Capture,
@@ -155,13 +159,13 @@ impl BackdropPipelines {
 }
 
 impl Pyramid {
-    fn new(device: &ID3D11Device, size: [u32; 2]) -> Result<Self> {
+    fn new(device: &ID3D11Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<Self> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size[0],
             Height: size[1],
             MipLevels: MIPS as u32,
             ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -179,7 +183,7 @@ impl Pyramid {
         let mut levels: [Option<ID3D11ShaderResourceView>; MIPS] = Default::default();
         for mip in 0..MIPS {
             let target_desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                Format: RENDER_TARGET_FORMAT,
+                Format: format,
                 ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_RTV {
@@ -197,7 +201,7 @@ impl Pyramid {
                 )?;
                 device.CreateShaderResourceView(
                     &texture,
-                    Some(&level_view_desc(mip as u32, 1)),
+                    Some(&level_view_desc(format, mip as u32, 1)),
                     Some(&mut levels[mip]),
                 )?;
             }
@@ -207,7 +211,7 @@ impl Pyramid {
         unsafe {
             device.CreateShaderResourceView(
                 &texture,
-                Some(&level_view_desc(0, MIPS as u32)),
+                Some(&level_view_desc(format, 0, MIPS as u32)),
                 Some(&mut all_levels),
             )?
         };
@@ -221,9 +225,9 @@ impl Pyramid {
     }
 }
 
-fn level_view_desc(most_detailed: u32, count: u32) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
+fn level_view_desc(format: DXGI_FORMAT, most_detailed: u32, count: u32) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
     D3D11_SHADER_RESOURCE_VIEW_DESC {
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D11_TEX2D_SRV {
@@ -345,7 +349,7 @@ impl DirectXRenderer {
                         scene,
                         *shader,
                         range.start + run.elements.start..range.start + run.elements.end,
-                        RENDER_TARGET_FORMAT,
+                        hdr_output::format(self.output),
                         [resources.viewport.Width, resources.viewport.Height],
                         pyramid.all_levels.as_ref().map(|view| (view, params)),
                     )?
@@ -371,7 +375,7 @@ impl DirectXRenderer {
             scene,
             shader,
             range,
-            RENDER_TARGET_FORMAT,
+            hdr_output::format(self.output),
             [resources.viewport.Width, resources.viewport.Height],
             None,
         )

@@ -69,6 +69,7 @@ mod shader_compilation {
             "native_view",
             "backdrop_material",
             "backdrop_pyramid",
+            "hdr_output",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

@@ -30,7 +30,7 @@ use windows::{
 };
 
 use super::{
-    DirectComposition, DirectXRenderer, DirectXRendererDevices, PipelineState,
+    DirectComposition, DirectXRenderer, DirectXRendererDevices, PipelineState, RENDER_TARGET_FORMAT,
     create_opaque_blend_state, create_render_target_and_its_view,
     create_swap_chain_for_composition, shader_resources::ShaderModule,
 };
@@ -231,7 +231,7 @@ impl NativeViewTree {
         };
         let swap_chain = match self.background.take() {
             Some(swap_chain) => swap_chain,
-            None => create_swap_chain_for_composition(&devices.dxgi_factory, &devices.device, 1, 1)?,
+            None => create_swap_chain_for_composition(&devices.dxgi_factory, &devices.device, 1, 1, RENDER_TARGET_FORMAT)?,
         };
         let (_, render_target_view) = create_render_target_and_its_view(&swap_chain, &devices.device)?;
         // SAFETY: the view is of this swap chain's current back buffer, on GPUI's device and context.

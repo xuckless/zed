@@ -1476,3 +1476,38 @@ float4 native_view_fragment(float4 position: SV_Position): SV_Target {
 }
 
 #include "material.hlsl"
+
+/*
+**
+**              High dynamic range output (patch 0163)
+**
+*/
+
+// Decodes the frame for an scRGB (linear, G10) swap chain. The frame is drawn into a float texture with GPUI's
+// gamma-encoded colours and blending, as on SDR (so alpha_correction.hlsl's text path sees the values it always
+// does), and bound to t0 here.
+cbuffer HdrOutputParams: register(b3) {
+    // The scRGB value SDR white decodes to: the user's SDR white level over 80 nits (hdr_plan.rs).
+    float hdr_sdr_white_scale;
+    float3 hdr_output_pad;
+};
+
+float4 hdr_output_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return backdrop_pyramid_vertex(vertex_id);
+}
+
+// The sRGB decoding, continued past 1 and mirrored below 0 as extended sRGB is (IEC 61966-2-2).
+float3 extended_srgb_to_linear(float3 encoded) {
+    float3 magnitude = abs(encoded);
+    float3 higher = pow((magnitude + 0.055) / 1.055, 2.4);
+    float3 lower = magnitude / 12.92;
+    return sign(encoded) * (magnitude < 0.04045 ? lower : higher);
+}
+
+float4 hdr_output_fragment(float4 position: SV_Position): SV_Target {
+    float4 color = t_sprite.Load(int3(position.xy, 0));
+    // GPUI's blending leaves the frame premultiplied: alpha is divided out before decoding and multiplied back.
+    float3 straight = color.a > 0.0 ? color.rgb / color.a : color.rgb;
+    float alpha = color.a > 0.0 ? color.a : 1.0;
+    return float4(extended_srgb_to_linear(straight) * hdr_sdr_white_scale * alpha, color.a);
+}

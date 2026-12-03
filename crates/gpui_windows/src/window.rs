@@ -131,6 +131,7 @@ impl WindowsWindowState {
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
         draw_coordinator: Rc<DrawCoordinator>,
+        dynamic_range: gpui::DynamicRange,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -150,7 +151,8 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition)
+        let renderer =
+            DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition, dynamic_range)
             .context("Creating DirectX renderer")?;
         let callbacks = Callbacks::default();
         let input_handler = None;
@@ -290,6 +292,7 @@ impl WindowsWindowInner {
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
             context.draw_coordinator.clone(),
+            context.dynamic_range,
         )?;
 
         Ok(Rc::new(Self {
@@ -444,6 +447,8 @@ struct WindowCreateContext {
     invalidate_devices: Arc<AtomicBool>,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
+    /// Standard or high dynamic range ([`gpui::WindowOptions::dynamic_range`], patch 0163).
+    dynamic_range: gpui::DynamicRange,
 }
 
 impl WindowsWindow {
@@ -559,6 +564,7 @@ impl WindowsWindow {
             invalidate_devices,
             draw_coordinator,
             parent_hwnd,
+            dynamic_range: params.dynamic_range,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -1101,6 +1107,12 @@ impl PlatformWindow for WindowsWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs().log_err()
+    }
+
+    // Reads the display again, so it follows the window between screens and the SDR brightness slider; the frames
+    // after it decode with the levels it read (patch 0163).
+    fn hdr_headroom(&self) -> f32 {
+        self.state.renderer.borrow().hdr_headroom()
     }
 
     fn gpu_tier(&self) -> GpuTier {

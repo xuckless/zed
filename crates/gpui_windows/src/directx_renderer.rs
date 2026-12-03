@@ -28,6 +28,9 @@ mod backdrop_plan;
 mod custom_material;
 mod directx_backdrop;
 mod gpu_timer;
+mod hdr_display;
+mod hdr_output;
+mod hdr_plan;
 pub(crate) mod native_view_host;
 mod native_view_surface;
 pub(crate) mod native_view_tree;
@@ -58,6 +61,12 @@ pub(crate) struct DirectXRenderer {
     width: u32,
     height: u32,
 
+    /// The swap chain the window's dynamic range gets (patch 0163).
+    output: hdr_plan::Output,
+    /// What the window's display reported when last read: at creation, on resize and on every
+    /// [`DirectXRenderer::hdr_headroom`]. A `Cell`, so the headroom is read through a shared borrow.
+    display: std::cell::Cell<Option<hdr_plan::DisplayLevels>>,
+
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
@@ -80,8 +89,12 @@ pub(crate) struct DirectXRendererDevices {
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
+    output: hdr_plan::Output,
+    /// What GPUI draws into: the swap chain's buffer, or the encoded float texture of an scRGB swap chain.
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
+    /// Where the frame ends up: `render_target` itself, or the swap chain's buffer it is decoded into (patch 0163).
+    presented: hdr_output::Presented,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
@@ -106,6 +119,8 @@ struct DirectXRenderPipelines {
     custom_materials: custom_material::CustomMaterialRenderer,
     /// Times each frame on the GPU for the window's frame-time governor (patch 0156).
     gpu_timer: Option<gpu_timer::GpuTimer>,
+    /// Decodes an scRGB window's frame onto its swap chain (patch 0163).
+    hdr_decode: hdr_output::DecodePass,
 }
 
 struct DirectXGlobalElements {
@@ -174,6 +189,7 @@ impl DirectXRenderer {
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
+        dynamic_range: DynamicRange,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -184,17 +200,19 @@ impl DirectXRenderer {
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let native_views = NativeViews::default();
+        let output = hdr_plan::Output::for_range(dynamic_range);
         let resources = DirectXResources::new(
             &devices,
             1,
             1,
             hwnd,
             disable_direct_composition,
+            output,
         )
         .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, hdr_output::format(output))
             .context("Creating DirectX render pipelines")?;
 
         let direct_composition = if disable_direct_composition {
@@ -208,7 +226,7 @@ impl DirectXRenderer {
             Some(composition)
         };
 
-        Ok(DirectXRenderer {
+        let renderer = DirectXRenderer {
             hwnd,
             atlas,
             devices: Some(devices),
@@ -220,8 +238,31 @@ impl DirectXRenderer {
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
+            output,
+            display: std::cell::Cell::new(None),
             skip_draws: false,
-        })
+        };
+        renderer.refresh_display();
+        Ok(renderer)
+    }
+
+    /// How many times SDR white the window shows ([`PlatformWindow::hdr_headroom`]): 1 for a standard swap chain
+    /// or an SDR output, else the display's peak over its SDR white level, as last read ([`Self::refresh_display`]).
+    pub(crate) fn hdr_headroom(&self) -> f32 {
+        self.output.headroom(self.display.get())
+    }
+
+    /// Reads the window's display levels again, for the headroom and the SDR white the frames decode with; only an
+    /// scRGB window needs them. The window calls it when it moves to another monitor and when the displays or the
+    /// system settings change (HDR on or off, the SDR brightness slider).
+    pub(crate) fn refresh_display(&self) {
+        match (self.output, &self.devices) {
+            (hdr_plan::Output::Scrgb, Some(devices)) => self.display.set(hdr_display::display_levels(
+                &devices.dxgi_factory,
+                self.hwnd,
+            )),
+            (hdr_plan::Output::Scrgb, None) | (hdr_plan::Output::Standard, _) => {}
+        }
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -346,11 +387,12 @@ impl DirectXRenderer {
             self.height,
             self.hwnd,
             disable_direct_composition,
+            self.output,
         )
         .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, hdr_output::format(self.output))
             .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = if disable_direct_composition {
@@ -421,7 +463,7 @@ impl DirectXRenderer {
         if let Some(devices) = &self.devices {
             self.pipelines
                 .custom_materials
-                .prepare(&devices.device, scene, RENDER_TARGET_FORMAT)?;
+                .prepare(&devices.device, scene, hdr_output::format(self.output))?;
         }
 
         let annotation = self
@@ -449,6 +491,8 @@ impl DirectXRenderer {
                 scene,
                 [self.width, self.height],
                 opaque,
+                // A capture is a copy of the target, so the pyramid takes its format (patch 0163).
+                hdr_output::format(self.output),
             )?;
         }
         let mut quad_cursor: u32 = 0;
@@ -520,7 +564,15 @@ impl DirectXRenderer {
                 )
             })?;
         }
-        if let (Some(devices), Some(timer)) = (&self.devices, &self.pipelines.gpu_timer) {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        self.pipelines.hdr_decode.draw(
+            &devices.device_context,
+            &resources.presented,
+            &resources.viewport,
+            self.output.sdr_white_scale(self.display.get()),
+        )?;
+        if let Some(timer) = &self.pipelines.gpu_timer {
             timer.end(&devices.device_context);
         }
         self.discard_depth_buffer();
@@ -559,6 +611,11 @@ impl DirectXRenderer {
         // A CPU-readable copy of the render target.
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { render_target.GetDesc(&mut desc) };
+        // The read-back below is 4 bytes a pixel; an scRGB window's target is half floats (patch 0163).
+        anyhow::ensure!(
+            desc.Format == RENDER_TARGET_FORMAT,
+            "render_to_image reads standard range windows only"
+        );
         let width = desc.Width;
         let height = desc.Height;
         let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -650,6 +707,8 @@ impl DirectXRenderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
+        // An scRGB window also holds the swap chain's buffer, which must go before the buffers can resize.
+        resources.presented = hdr_output::Presented::Direct;
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -662,7 +721,7 @@ impl DirectXRenderer {
                     BUFFER_COUNT as u32,
                     width,
                     height,
-                    RENDER_TARGET_FORMAT,
+                    hdr_output::format(resources.output),
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )
                 .context("Failed to resize swap chain")?;
@@ -677,6 +736,7 @@ impl DirectXRenderer {
             );
         }
 
+        self.refresh_display();
         Ok(())
     }
 
@@ -982,31 +1042,38 @@ impl DirectXResources {
         height: u32,
         hwnd: HWND,
         disable_direct_composition: bool,
+        output: hdr_plan::Output,
     ) -> Result<Self> {
+        let format = hdr_output::format(output);
         let swap_chain = if disable_direct_composition {
-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
+            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height, format)?
         } else {
             create_swap_chain_for_composition(
                 &devices.dxgi_factory,
                 &devices.device,
                 width,
                 height,
+                format,
             )?
         };
+        hdr_output::set_color_space(&swap_chain, output)?;
 
         let (
             render_target,
             render_target_view,
+            presented,
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
+        ) = create_resources(devices, &swap_chain, output, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
+            output,
             render_target: Some(render_target),
             render_target_view,
+            presented,
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
@@ -1023,21 +1090,33 @@ impl DirectXResources {
         let (
             render_target,
             render_target_view,
+            presented,
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        ) = create_resources(devices, &self.swap_chain, self.output, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
+        self.presented = presented;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())
     }
+
+    /// The texture the window shows: the swap chain's buffer, which is `render_target` itself unless an scRGB window
+    /// decodes into it (patch 0163).
+    fn presented_texture(&self) -> Option<&ID3D11Texture2D> {
+        match &self.presented {
+            hdr_output::Presented::Direct => self.render_target.as_ref(),
+            hdr_output::Presented::Decoded { back_buffer, .. } => Some(back_buffer),
+        }
+    }
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    /// The pipelines for a target of `format` (the window's output, patch 0163).
+    pub fn new(device: &ID3D11Device, format: DXGI_FORMAT) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -1091,7 +1170,7 @@ impl DirectXRenderPipelines {
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
         let native_view_holes = native_view_tree::hole_pipeline(device)?;
-        let backdrops = directx_backdrop::BackdropPipelines::new(device)?;
+        let backdrops = directx_backdrop::BackdropPipelines::new(device, format)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1108,6 +1187,7 @@ impl DirectXRenderPipelines {
             backdrops,
             custom_materials: Default::default(),
             gpu_timer: gpu_timer::GpuTimer::new(device).log_err(),
+            hdr_decode: hdr_output::DecodePass::new(device)?,
         })
     }
 }
@@ -1438,11 +1518,12 @@ fn create_swap_chain_for_composition(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         Stereo: false.into(),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
@@ -1465,13 +1546,14 @@ fn create_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<IDXGISwapChain1> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         Stereo: false.into(),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
@@ -1494,23 +1576,26 @@ fn create_swap_chain(
 fn create_resources(
     devices: &DirectXRendererDevices,
     swap_chain: &IDXGISwapChain1,
+    output: hdr_plan::Output,
     width: u32,
     height: u32,
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
+    hdr_output::Presented,
     ID3D11Texture2D,
     Option<ID3D11DepthStencilView>,
     D3D11_VIEWPORT,
 )> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+    let (render_target, render_target_view, presented) =
+        hdr_output::draw_target(&devices.device, swap_chain, output, width, height)?;
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
         render_target_view,
+        presented,
         depth_stencil_texture,
         depth_stencil_view,
         viewport,
@@ -1838,6 +1923,7 @@ pub(crate) mod shader_resources {
         NativeView,
         BackdropMaterial,
         BackdropPyramid,
+        HdrOutput,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1923,6 +2009,10 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => BACKDROP_PYRAMID_VERTEX_BYTES,
                     ShaderTarget::Fragment => BACKDROP_PYRAMID_FRAGMENT_BYTES,
                 },
+                ShaderModule::HdrOutput => match target {
+                    ShaderTarget::Vertex => HDR_OUTPUT_VERTEX_BYTES,
+                    ShaderTarget::Fragment => HDR_OUTPUT_FRAGMENT_BYTES,
+                },
             };
             Self { inner: bytes }
         }
@@ -2006,6 +2096,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::NativeView => "native_view",
                 ShaderModule::BackdropMaterial => "backdrop_material",
                 ShaderModule::BackdropPyramid => "backdrop_pyramid",
+                ShaderModule::HdrOutput => "hdr_output",
             }
         }
     }
