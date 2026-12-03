@@ -29,6 +29,7 @@ pub fn list(
         render_item: Box::new(render_item),
         style: StyleRefinement::default(),
         sizing_behavior: ListSizingBehavior::default(),
+        a11y: ListA11y::default(),
     }
 }
 
@@ -38,12 +39,40 @@ pub struct List {
     render_item: Box<RenderItemFn>,
     style: StyleRefinement,
     sizing_behavior: ListSizingBehavior,
+    a11y: ListA11y,
+}
+
+/// What a list shows assistive technology: with an id and a role it gets a node that reports its scroll position
+/// and takes the scroll actions (window/a11y/scroll.rs).
+#[derive(Default)]
+struct ListA11y {
+    id: Option<crate::ElementId>,
+    role: Option<accesskit::Role>,
+    label: Option<crate::SharedString>,
 }
 
 impl List {
     /// Set the sizing behavior for the list.
     pub fn with_sizing_behavior(mut self, behavior: ListSizingBehavior) -> Self {
         self.sizing_behavior = behavior;
+        self
+    }
+
+    /// Give the list an element id, which (with a [`role`](Self::role)) puts it in the accessibility tree.
+    pub fn id(mut self, id: impl Into<crate::ElementId>) -> Self {
+        self.a11y.id = Some(id.into());
+        self
+    }
+
+    /// Set the list's accessible role, usually `Role::List` or `Role::ScrollView`.
+    pub fn role(mut self, role: accesskit::Role) -> Self {
+        self.a11y.role = Some(role);
+        self
+    }
+
+    /// Set the list's accessible label.
+    pub fn aria_label(mut self, label: impl Into<crate::SharedString>) -> Self {
+        self.a11y.label = Some(label.into());
         self
     }
 }
@@ -1456,11 +1485,21 @@ impl Element for List {
     type PrepaintState = ListPrepaintState;
 
     fn id(&self) -> Option<crate::ElementId> {
-        None
+        self.a11y.id.clone()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn a11y_role(&self) -> Option<accesskit::Role> {
+        self.a11y.role
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        if let Some(label) = &self.a11y.label {
+            node.set_label(label.to_string());
+        }
     }
 
     fn request_layout(
@@ -1541,14 +1580,15 @@ impl Element for List {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> ListPrepaintState {
-        let state = &mut *self.state.0.borrow_mut();
+        let mut state_ref = self.state.0.borrow_mut();
+        let state = &mut *state_ref;
         state.reset = false;
 
         let mut style = Style::default();
@@ -1602,6 +1642,19 @@ impl Element for List {
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
+        drop(state_ref);
+        if let Some(id) = id {
+            let scale = window.scale_factor();
+            window.a11y.report_scroll(
+                id.accesskit_node_id(),
+                crate::window::a11y::scroll::Scroller::List(self.state.clone()),
+                bounds,
+                -self.state.scroll_px_offset_for_scrollbar(),
+                self.state.max_offset_for_scrollbar(),
+                crate::point(false, true),
+                scale,
+            );
+        }
         ListPrepaintState { hitbox, layout }
     }
 

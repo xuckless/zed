@@ -277,6 +277,21 @@ fn node_to_json(
     if node.is_modal() {
         aria.insert("modal".into(), json!(true));
     }
+    if node.clips_children() {
+        aria.insert("clips_children".into(), json!(true));
+    }
+    for (key, value) in [
+        ("scroll_x", node.scroll_x()),
+        ("scroll_x_min", node.scroll_x_min()),
+        ("scroll_x_max", node.scroll_x_max()),
+        ("scroll_y", node.scroll_y()),
+        ("scroll_y_min", node.scroll_y_min()),
+        ("scroll_y_max", node.scroll_y_max()),
+    ] {
+        if let Some(value) = value {
+            aria.insert(key.into(), json!(value));
+        }
+    }
 
     // Numeric properties.
     if let Some(v) = node.numeric_value() {

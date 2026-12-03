@@ -102,6 +102,7 @@ use crate::*;
 
 pub(crate) mod announce;
 pub(crate) mod debug;
+pub(crate) mod scroll;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
@@ -150,6 +151,8 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// This frame's scroll containers, for the scroll actions ([`scroll`]).
+    pub(crate) scroll_containers: FxHashMap<NodeId, scroll::ScrollContainer>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -180,6 +183,7 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            scroll_containers: FxHashMap::default(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -280,6 +284,7 @@ impl A11y {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
+        self.scroll_containers.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
@@ -380,6 +385,8 @@ pub(crate) struct A11yNodeBuilder {
     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
     seen_ids: FxHashSet<NodeId>,
+    /// Each node's parent this frame, for `ScrollIntoView` to find the scroll containers around a node.
+    parents: FxHashMap<NodeId, NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -399,6 +406,7 @@ impl A11yNodeBuilder {
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
             seen_ids: FxHashSet::default(),
+            parents: FxHashMap::default(),
             focus: None,
             active_descendant: None,
             #[cfg(debug_assertions)]
@@ -427,14 +435,23 @@ impl A11yNodeBuilder {
         true
     }
 
+    /// What every node added this frame, pushed or a leaf, goes through once: the frame's records of it (its parent
+    /// here). To record more of a node, add a line.
+    fn on_add(&mut self, id: NodeId, _node: &mut accesskit::Node) {
+        if let Some(parent) = self.ids_stack.last() {
+            self.parents.insert(id, *parent);
+        }
+    }
+
     /// Push a new node onto the stack. It becomes a child of the current
     /// top-of-stack node.
     ///
     /// Returns `true` if the node was successfully pushed.
-    pub(crate) fn push(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+    pub(crate) fn push(&mut self, id: NodeId, mut node: accesskit::Node) -> bool {
         if !self.can_push(id) {
             return false;
         }
+        self.on_add(id, &mut node);
 
         if let Some(parent) = self.nodes_stack.last_mut() {
             parent.push_child(id);
@@ -449,10 +466,11 @@ impl A11yNodeBuilder {
     /// followed by a [`Self::pop`].
     ///
     /// Returns `true` if the node was successfully pushed.
-    pub(crate) fn push_leaf(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+    pub(crate) fn push_leaf(&mut self, id: NodeId, mut node: accesskit::Node) -> bool {
         if !self.can_push(id) {
             return false;
         }
+        self.on_add(id, &mut node);
 
         if let Some(parent) = self.nodes_stack.last_mut() {
             parent.push_child(id);
@@ -481,6 +499,7 @@ impl A11yNodeBuilder {
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
+        self.parents.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);

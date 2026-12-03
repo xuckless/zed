@@ -8515,6 +8515,20 @@ impl Window {
             accesskit::Action::Blur => {
                 self.blur(cx);
             }
+            accesskit::Action::ScrollUp
+            | accesskit::Action::ScrollDown
+            | accesskit::Action::ScrollLeft
+            | accesskit::Action::ScrollRight
+            | accesskit::Action::SetScrollOffset
+            | accesskit::Action::ScrollIntoView => {
+                if !self.handle_a11y_scroll(&request) {
+                    log::debug!(
+                        "a11y: no scroll for {:?} on {:?}",
+                        request.action,
+                        request.target_node
+                    );
+                }
+            }
             _ => {
                 log::debug!(
                     "Unhandled a11y action: {:?} on {:?}",

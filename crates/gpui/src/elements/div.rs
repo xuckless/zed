@@ -2619,7 +2619,7 @@ impl Interactivity {
                             }
 
                             let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
+                                self.clamp_scroll_position(global_id, bounds, &style, window, cx);
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
@@ -2662,6 +2662,7 @@ impl Interactivity {
 
     fn clamp_scroll_position(
         &self,
+        global_id: Option<&GlobalElementId>,
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
@@ -2771,6 +2772,22 @@ impl Interactivity {
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
+            }
+
+            if let Some(global_id) = global_id {
+                let axes = style.overflow.map(|overflow| overflow == Overflow::Scroll);
+                let scale = window.scale_factor();
+                window.a11y.report_scroll(
+                    global_id.accesskit_node_id(),
+                    crate::window::a11y::scroll::Scroller::Offset(
+                        self.scroll_offset.clone().unwrap_or_default(),
+                    ),
+                    bounds,
+                    -*scroll_offset,
+                    scroll_max,
+                    axes,
+                    scale,
+                );
             }
 
             *scroll_offset
