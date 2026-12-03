@@ -76,6 +76,7 @@ use std::{
 };
 
 mod native_views;
+mod prompt_buttons;
 mod touch;
 mod touch_recognizer;
 
@@ -1844,13 +1845,10 @@ impl PlatformWindow for MacWindow {
         // focus (and therefore Space) defaults to Cancel, leaving the middle button of
         // prompts like "Save / Don't Save / Cancel" unreachable from the keyboard. Move
         // the initial focus onto the last non-cancel, non-default button instead.
-        let initial_focus_ix = answers
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, label)| !label.is_cancel())
-            .map(|(ix, _)| ix)
-            .filter(|&ix| ix > 0);
+        // Parallax: the default is the first non-cancel answer wherever it is listed
+        // (prompt_buttons.rs), so a Cancel listed first neither takes Return nor the place.
+        let initial_focus_ix = prompt_buttons::initial_focus(answers);
+        let cancel_ix = answers.iter().position(PromptButton::is_cancel);
 
         let alert = NSAlert::new(self.1);
         alert.setAlertStyle(match level {
@@ -1867,12 +1865,13 @@ impl PlatformWindow for MacWindow {
         }
 
         let mut initial_focus_button: Option<Retained<NSButton>> = None;
-        for (ix, answer) in answers.iter().enumerate() {
+        for ix in prompt_buttons::alert_order(answers) {
+            let answer = &answers[ix];
             let title = NSString::from_str(answer.label());
             let button = alert.addButtonWithTitle(&title);
             button.setTag(ix as NSInteger);
 
-            if answer.is_cancel() {
+            if Some(ix) == cancel_ix {
                 if let Some(key) = core::char::from_u32(crate::events::ESCAPE_KEY as u32) {
                     let key = NSString::from_str(&key.to_string());
                     button.setKeyEquivalent(&key);
