@@ -28,6 +28,7 @@ use crate::{
     WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
+use crate::{Backdrop, CornerShape, MaterialTier, PaintBackdrop};
 use crate::gestures::{
     BackGestureSource, PanAxes, PinchArena, PinchChange, RecognizedTouchGesture,
     TouchGestureRecognizer,
@@ -1525,6 +1526,8 @@ pub struct Window {
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
+    /// See [`Window::material_tier`].
+    material_tier: MaterialTier,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: u64,
@@ -2831,6 +2834,8 @@ impl Window {
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            // Set from the renderer and the app at the start of every draw, before anything paints.
+            material_tier: MaterialTier::Solid,
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
@@ -4469,6 +4474,11 @@ impl Window {
         {
             self.platform_window.end_composition();
         }
+        self.material_tier = crate::tier(
+            self.platform_window.gpu_tier(),
+            cx.reduce_transparency(),
+            cx.material_tier_cap(),
+        );
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -5693,6 +5703,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
+                corner_shape: CornerShape::Circular,
                 pad: 0,
             });
         }
@@ -5738,6 +5749,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
+                corner_shape: CornerShape::Circular,
                 pad: 0,
             });
         }
@@ -5809,8 +5821,48 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            corner_shape: quad.corner_shape,
         };
         self.insert_quad(quad);
+    }
+
+    /// Paints a backdrop material into the scene for the next frame at the current z-index: the renderer draws it
+    /// from what was painted before it within `bounds` and the material's reach. The window's
+    /// [`Window::material_tier`] decides how much of it draws; at the Solid tier it is a quad of its fallback colour.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_shape: CornerShape,
+        backdrop: Backdrop,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let opacity = self.element_opacity();
+        let scale_factor = self.scale_factor();
+        let material = match backdrop {
+            Backdrop::Material(material) => material,
+        };
+        let material = material
+            .opacity(material.opacity * opacity)
+            .scale(scale_factor);
+        self.next_frame.scene.insert_primitive(PaintBackdrop {
+            order: 0,
+            tier: self.material_tier,
+            corner_shape,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii.scale(scale_factor),
+            material,
+        });
+    }
+
+    /// How much of a backdrop material this window draws ([`crate::tier`]): from its renderer's GPU tier, the app's
+    /// reduce-transparency setting and its cap ([`App::set_material_tier_cap`]). Updated at the start of every draw.
+    pub fn material_tier(&self) -> MaterialTier {
+        self.material_tier
     }
 
     fn insert_quad(&mut self, quad: Quad) {
@@ -9329,9 +9381,19 @@ pub struct PaintQuad {
     pub border_color: Hsla,
     /// The style of the quad's borders.
     pub border_style: BorderStyle,
+    /// The shape of the quad's corners.
+    pub corner_shape: CornerShape,
 }
 
 impl PaintQuad {
+    /// Sets the shape of the quad's corners.
+    pub fn corner_shape(self, corner_shape: CornerShape) -> Self {
+        PaintQuad {
+            corner_shape,
+            ..self
+        }
+    }
+
     /// Sets the corner radii of the quad.
     pub fn corner_radii(self, corner_radii: impl Into<Corners<Pixels>>) -> Self {
         PaintQuad {
@@ -9381,6 +9443,7 @@ pub fn quad(
         border_widths: border_widths.into(),
         border_color: border_color.into(),
         border_style,
+        corner_shape: CornerShape::Circular,
     }
 }
 
@@ -9393,6 +9456,7 @@ pub fn fill(bounds: impl Into<Bounds<Pixels>>, background: impl Into<Background>
         border_widths: (0.).into(),
         border_color: transparent_black(),
         border_style: BorderStyle::default(),
+        corner_shape: CornerShape::Circular,
     }
 }
 
@@ -9409,6 +9473,7 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+        corner_shape: CornerShape::Circular,
     }
 }
 

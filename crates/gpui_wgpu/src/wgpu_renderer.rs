@@ -1654,6 +1654,11 @@ impl WgpuRendererCore {
                             self.draw_instances(holes, pipeline, instance_range(range), &mut pass);
                         }
                     }
+                    // The window reports no GPU tier, so the scene draws every backdrop as its fallback quad and
+                    // holds none for this renderer.
+                    PrimitiveBatch::Backdrops(_) => {}
+                    // Kinds newer than this renderer draw nothing.
+                    _ => {}
                 }
             }
         }
@@ -2727,6 +2732,7 @@ mod tests {
         Quad {
             order: 0,
             border_style: BorderStyle::Solid,
+            corner_shape: Default::default(),
             bounds,
             content_mask: ContentMask { bounds },
             background: color.into(),
@@ -2907,6 +2913,7 @@ mod tests {
         let quad = Quad {
             order: 41,
             border_style: BorderStyle::Dashed,
+            corner_shape: Default::default(),
             bounds: Bounds {
                 origin: Point {
                     x: 1.0.into(),

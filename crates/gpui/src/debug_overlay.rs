@@ -219,6 +219,7 @@ fn solid_quad(
     Quad {
         order: 0,
         border_style: BorderStyle::Solid,
+        corner_shape: Default::default(),
         bounds,
         content_mask: *content_mask,
         background: color.into(),

@@ -5,6 +5,7 @@ use crate::{
     SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
     TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
+use crate::{Backdrop, CornerShape};
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
     overflow_style_methods, padding_style_methods, position_style_methods,
@@ -499,6 +500,19 @@ pub trait Styled: Sized {
     /// Sets the border style of the element.
     fn border_dashed(mut self) -> Self {
         self.style().border_style = Some(BorderStyle::Dashed);
+        self
+    }
+
+    /// Sets the shape of the element's rounded corners.
+    fn corner_shape(mut self, corner_shape: CornerShape) -> Self {
+        self.style().corner_shape = Some(corner_shape);
+        self
+    }
+
+    /// Draws a material from what is behind the element, under its background (CSS `backdrop-filter`):
+    /// `div().backdrop(BackdropMaterial::glass())`.
+    fn backdrop(mut self, backdrop: impl Into<Backdrop>) -> Self {
+        self.style().backdrop = Some(backdrop.into());
         self
     }
 

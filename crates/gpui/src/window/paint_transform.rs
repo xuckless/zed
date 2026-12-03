@@ -211,6 +211,12 @@ impl DevicePaintTransform {
                 native_view.bounds = self.bounds(native_view.bounds);
                 native_view.content_mask = self.mask(native_view.content_mask);
             }
+            Primitive::Backdrop(backdrop) => {
+                backdrop.bounds = self.bounds(backdrop.bounds);
+                backdrop.content_mask = self.mask(backdrop.content_mask);
+                backdrop.corner_radii = self.corners(backdrop.corner_radii);
+                backdrop.material = backdrop.material.scale(self.length(ScaledPixels(1.)).0);
+            }
         }
     }
 }

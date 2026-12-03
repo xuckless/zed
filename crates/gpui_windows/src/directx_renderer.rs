@@ -459,6 +459,11 @@ impl DirectXRenderer {
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 PrimitiveBatch::NativeViews(range) => self.draw_native_view_holes(range),
+                // The window reports no GPU tier, so the scene draws every backdrop as its fallback quad and
+                // holds none for this renderer.
+                PrimitiveBatch::Backdrops(_) => Ok(()),
+                // Kinds newer than this renderer draw nothing.
+                _ => Ok(()),
             }
             .with_context(|| {
                 format!(

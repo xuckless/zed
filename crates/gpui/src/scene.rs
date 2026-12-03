@@ -9,6 +9,7 @@ use crate::{
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree, window::DevicePaintTransform,
 };
+use crate::{CornerShape, MaterialTier, PaintBackdrop};
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
@@ -43,9 +44,10 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether a primitive that keeps paint order (a native view, a backdrop)
+    /// was painted in the layer, which then can't be drawn as one: what was
+    /// painted after it has to cover it.
+    keeps_paint_order: bool,
 }
 
 #[derive(Default)]
@@ -64,6 +66,10 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub backdrops: Vec<PaintBackdrop>,
+    /// The clipped bounds of the native views painted so far, so a backdrop
+    /// painted over one can draw solid: the renderer can't read the view.
+    native_view_bounds: Vec<Bounds<ScaledPixels>>,
     /// Whether the window has native views attached, shown or not. A renderer keeps
     /// what showing one needs (a blending alpha mode, its hole pipeline) while this is
     /// true, so a view that hides and shows again rebuilds nothing.
@@ -91,6 +97,8 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.backdrops.clear();
+        self.native_view_bounds.clear();
         self.animations.clear();
         self.paint_animations.clear();
     }
@@ -153,8 +161,8 @@ impl Scene {
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            max_shared_kind: PrimitiveKind::Backdrop,
+            keeps_paint_order: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer);
     }
@@ -173,8 +181,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer);
+        if layer.keeps_paint_order {
+            self.insert_layer_in_paint_order(layer);
             return;
         }
         let order =
@@ -188,20 +196,21 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or a backdrop was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
     /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer) {
+    /// view erases what is drawn before it and a backdrop reads it, so the
+    /// layer is inserted in parts: what was painted before each of them, the
+    /// view or backdrop, and what was painted after.
+    fn insert_layer_in_paint_order(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
             let primitive = primitive.clone();
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().keeps_paint_order() {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
             } else {
@@ -215,12 +224,12 @@ impl Scene {
         let Some(first) = primitives.first() else {
             return;
         };
-        let mut bounds = first.clipped_bounds();
+        let mut bounds = first.order_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::NativeView;
+        let mut max_shared_kind = PrimitiveKind::Backdrop;
         for primitive in &primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            bounds = bounds.join(&primitive.order_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -248,15 +257,29 @@ impl Scene {
         if clipped_bounds.is_empty() {
             return false;
         }
+        match &primitive {
+            Primitive::NativeView(_) => self.native_view_bounds.push(clipped_bounds),
+            Primitive::Backdrop(backdrop) => {
+                let over_native_view = self
+                    .native_view_bounds
+                    .iter()
+                    .any(|view| view.intersects(&backdrop.reach_bounds()));
+                if backdrop.tier == MaterialTier::Solid || over_native_view {
+                    primitive = Primitive::Quad(backdrop.fallback_quad());
+                }
+            }
+            _ => {}
+        }
 
         let kind = primitive.kind();
+        let order_bounds = primitive.order_bounds();
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
-            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.bounds = layer.bounds.join(&order_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.keeps_paint_order |= kind.keeps_paint_order();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -265,7 +288,7 @@ impl Scene {
         } else {
             let order = self
                 .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+                .insert(order_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -301,6 +324,9 @@ impl Scene {
                 order,
                 ..native_view
             }),
+            Primitive::Backdrop(backdrop) => {
+                self.backdrops.push(PaintBackdrop { order, ..backdrop })
+            }
         }
     }
 
@@ -347,6 +373,7 @@ impl Scene {
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
+        self.backdrops.sort_by_key(|backdrop| backdrop.order);
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -413,6 +440,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            backdrops_start: 0,
+            backdrops_iter: self.backdrops.iter().peekable(),
         }
     }
 }
@@ -487,6 +516,9 @@ pub(crate) enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     NativeView,
+    /// Last, so a backdrop sharing a draw order is drawn over everything else
+    /// in it, which it reads.
+    Backdrop,
 }
 
 impl PrimitiveKind {
@@ -504,6 +536,23 @@ impl PrimitiveKind {
             kind => kind,
         }
     }
+
+    /// Whether primitives of this kind are drawn exactly where they were
+    /// painted, splitting the layer they are painted in: a native view erases
+    /// what is drawn before it, a backdrop reads it. One row per kind.
+    fn keeps_paint_order(self) -> bool {
+        match self {
+            Self::NativeView | Self::Backdrop => true,
+            Self::Shadow
+            | Self::Quad
+            | Self::Path
+            | Self::Underline
+            | Self::MonochromeSprite
+            | Self::SubpixelSprite
+            | Self::PolychromeSprite
+            | Self::Surface => false,
+        }
+    }
 }
 
 pub(crate) enum PaintOperation {
@@ -513,6 +562,7 @@ pub(crate) enum PaintOperation {
 }
 
 #[derive(Clone)]
+#[non_exhaustive]
 #[expect(missing_docs)]
 pub enum Primitive {
     Shadow(Shadow),
@@ -524,6 +574,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Backdrop(PaintBackdrop),
 }
 
 #[expect(missing_docs)]
@@ -539,6 +590,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Backdrop(_) => PrimitiveKind::Backdrop,
         }
     }
 
@@ -553,6 +605,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Backdrop(backdrop) => &backdrop.bounds,
         }
     }
 
@@ -581,6 +634,16 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Backdrop(backdrop) => &backdrop.content_mask,
+        }
+    }
+
+    /// The bounds that order the primitive against others: what it covers,
+    /// and for a backdrop also what it reads, which must be drawn before it.
+    fn order_bounds(&self) -> Bounds<ScaledPixels> {
+        match self {
+            Primitive::Backdrop(backdrop) => backdrop.reach_bounds(),
+            _ => self.clipped_bounds(),
         }
     }
 }
@@ -611,6 +674,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    backdrops_start: usize,
+    backdrops_iter: Peekable<slice::Iter<'a, PaintBackdrop>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -652,6 +717,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.backdrops_iter.peek().map(|backdrop| backdrop.order),
+                PrimitiveKind::Backdrop,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -814,6 +883,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Backdrop => {
+                let backdrops_start = self.backdrops_start;
+                let mut backdrops_end = backdrops_start + 1;
+                self.backdrops_iter.next();
+                while self
+                    .backdrops_iter
+                    .next_if(|backdrop| (backdrop.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    backdrops_end += 1;
+                }
+                self.backdrops_start = backdrops_end;
+                Some(PrimitiveBatch::Backdrops(backdrops_start..backdrops_end))
+            }
         }
     }
 }
@@ -827,6 +910,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     allow(dead_code)
 )]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum PrimitiveBatch {
     Shadows(Range<usize>),
     Quads(Range<usize>),
@@ -847,6 +931,8 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// Backdrop materials, read from what was drawn before them.
+    Backdrops(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -880,6 +966,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Backdrops(range) => format!("backdrops ({})", range.len()),
         }
     }
 }
@@ -890,6 +977,9 @@ impl PrimitiveBatch {
 pub struct Quad {
     pub order: DrawOrder,
     pub border_style: BorderStyle,
+    /// Shares the 32-bit word that `border_style` had alone, so the instance
+    /// layout is unchanged; shaders read the border style from its low half.
+    pub corner_shape: CornerShape,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub background: Background,
@@ -936,7 +1026,9 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    /// Fills half the word that was padding, so the layout is unchanged.
+    pub corner_shape: CornerShape,
+    pub pad: u16, // align to 8 bytes
 }
 
 impl From<Shadow> for Primitive {
@@ -947,7 +1039,7 @@ impl From<Shadow> for Primitive {
 
 /// The style of a border.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[repr(C)]
+#[repr(u16)]
 pub enum BorderStyle {
     /// A solid border.
     #[default]
@@ -1497,5 +1589,219 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    /// One paint call in a scene row: what is painted, at which x (10 px squares).
+    #[derive(Clone, Copy)]
+    enum Paint {
+        Quad(f32),
+        Underline(f32),
+        NativeView(f32),
+        /// A backdrop at the Full tier with this frost radius (its reach).
+        Backdrop(f32, f32),
+        /// A backdrop the window draws at the Solid tier.
+        SolidBackdrop(f32),
+        PushLayer,
+        PopLayer,
+    }
+
+    fn backdrop(x: f32, frost: f32, tier: MaterialTier) -> PaintBackdrop {
+        PaintBackdrop {
+            order: 0,
+            tier,
+            corner_shape: CornerShape::Circular,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+            material: crate::BackdropMaterial::frosted(frost),
+        }
+    }
+
+    fn paint(scene: &mut Scene, paint: Paint) {
+        match paint {
+            Paint::Quad(x) => scene.insert_primitive(quad(x)),
+            Paint::Underline(x) => scene.insert_primitive(underline(x)),
+            Paint::NativeView(x) => scene.insert_primitive(PaintNativeView {
+                order: 0,
+                id: NativeViewId::for_test(1),
+                hitbox_id: HitboxId::placeholder(),
+                bounds: square(x),
+                content_mask: ContentMask { bounds: square(x) },
+                background: Hsla::default(),
+            }),
+            Paint::Backdrop(x, frost) => {
+                scene.insert_primitive(backdrop(x, frost, MaterialTier::Full))
+            }
+            Paint::SolidBackdrop(x) => scene.insert_primitive(backdrop(x, 0., MaterialTier::Solid)),
+            Paint::PushLayer => scene.push_layer(),
+            Paint::PopLayer => scene.pop_layer(),
+        }
+    }
+
+    #[test]
+    fn backdrops_are_drawn_where_they_were_painted() {
+        use Paint::*;
+        // (name, paint calls, batches drawn). A backdrop reads what is drawn before it, so everything painted
+        // before it within its reach comes first and everything painted after it there covers it.
+        let rows: &[(&str, &[Paint], &[&str])] = &[
+            (
+                "a backdrop is drawn over what was painted before it, of any kind",
+                &[Underline(0.), Quad(0.), Backdrop(0., 2.)],
+                &["underlines (1)", "quads (1)", "backdrops (1)"],
+            ),
+            (
+                "what is painted after a backdrop covers it, of any kind",
+                &[Backdrop(0., 2.), Underline(0.), Quad(0.)],
+                &["backdrops (1)", "underlines (1)", "quads (1)"],
+            ),
+            (
+                "a backdrop reads what was painted beside it within its reach",
+                &[Quad(15.), Backdrop(0., 8.)],
+                &["quads (1)", "backdrops (1)"],
+            ),
+            (
+                "what is painted after a backdrop within its reach covers it",
+                &[Backdrop(0., 8.), Quad(15.)],
+                &["backdrops (1)", "quads (1)"],
+            ),
+            (
+                "what is painted after a backdrop beyond its reach is drawn with the rest",
+                &[Quad(30.), Backdrop(0., 2.), Quad(15.)],
+                &["quads (2)", "backdrops (1)"],
+            ),
+            (
+                "a backdrop splits the layer it is painted in",
+                &[
+                    PushLayer,
+                    Quad(0.),
+                    Backdrop(0., 2.),
+                    Quad(0.),
+                    Quad(20.),
+                    PopLayer,
+                ],
+                &["quads (1)", "backdrops (1)", "quads (2)"],
+            ),
+            (
+                "a layer with a backdrop and a native view splits around both",
+                &[
+                    PushLayer,
+                    Quad(0.),
+                    Backdrop(0., 2.),
+                    Quad(0.),
+                    NativeView(0.),
+                    Quad(0.),
+                    PopLayer,
+                ],
+                &[
+                    "quads (1)",
+                    "backdrops (1)",
+                    "quads (1)",
+                    "native views (1)",
+                    "quads (1)",
+                ],
+            ),
+            (
+                "backdrops side by side are drawn in one batch",
+                &[Backdrop(0., 2.), Backdrop(40., 2.)],
+                &["backdrops (2)"],
+            ),
+            (
+                "a backdrop under a native view painted after it stays a backdrop",
+                &[Backdrop(0., 2.), NativeView(0.)],
+                &["backdrops (1)", "native views (1)"],
+            ),
+            (
+                "a backdrop over a native view painted before it draws its fallback quad",
+                &[NativeView(0.), Backdrop(0., 2.)],
+                &["native views (1)", "quads (1)"],
+            ),
+            (
+                "a native view within a backdrop's reach makes it a quad, drawn beside the view",
+                &[NativeView(15.), Backdrop(0., 8.)],
+                &["quads (1)", "native views (1)"],
+            ),
+            (
+                "a solid backdrop is its fallback quad, ordered as a quad",
+                &[Underline(0.), SolidBackdrop(0.), Underline(0.)],
+                &["underlines (1)", "quads (1)", "underlines (1)"],
+            ),
+        ];
+        for (name, paints, expected) in rows {
+            let mut scene = Scene::default();
+            for paint_call in *paints {
+                paint(&mut scene, *paint_call);
+            }
+            assert_eq!(batch_labels(&mut scene), *expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_solid_backdrop_draws_its_fallback_colour_in_its_shape() {
+        let mut solid = backdrop(0., 0., MaterialTier::Solid);
+        solid.corner_radii = Corners::all(ScaledPixels(3.));
+        solid.material = solid
+            .material
+            .fallback(crate::hsla(0.5, 0.5, 0.5, 0.8))
+            .opacity(0.5);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid);
+        scene.finish();
+        assert!(scene.backdrops.is_empty());
+        let quad = scene.quads[0];
+        assert_eq!(quad.bounds, solid.bounds);
+        assert_eq!(quad.corner_radii, solid.corner_radii);
+        assert_eq!(
+            quad.background,
+            crate::hsla(0.5, 0.5, 0.5, 0.4).into(),
+            "the fallback at the material's opacity"
+        );
+    }
+
+    #[test]
+    fn primitive_kinds_keep_paint_order() {
+        use PrimitiveKind::*;
+        // Kinds that split a layer: what one erases or reads must be drawn exactly before it.
+        let rows = [
+            (Shadow, false),
+            (Quad, false),
+            (Path, false),
+            (Underline, false),
+            (MonochromeSprite, false),
+            (SubpixelSprite, false),
+            (PolychromeSprite, false),
+            (Surface, false),
+            (NativeView, true),
+            (Backdrop, true),
+        ];
+        for (kind, keeps) in rows {
+            assert_eq!(kind.keeps_paint_order(), keeps, "{kind:?}");
+        }
+        assert_eq!(
+            [
+                Shadow,
+                Quad,
+                Path,
+                Underline,
+                MonochromeSprite,
+                SubpixelSprite
+            ]
+            .into_iter()
+            .chain([PolychromeSprite, Surface, NativeView])
+            .max(),
+            Some(NativeView)
+        );
+        assert!(
+            Backdrop > NativeView,
+            "a backdrop is drawn last in its draw order"
+        );
+    }
+
+    #[test]
+    fn the_new_corner_shape_leaves_instance_layouts_unchanged() {
+        // Shaders read a quad's second word as its border style and a shadow's last as padding.
+        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
+        assert_eq!(std::mem::offset_of!(Quad, corner_shape), 6);
+        assert_eq!(std::mem::offset_of!(Quad, bounds), 8);
+        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
     }
 }

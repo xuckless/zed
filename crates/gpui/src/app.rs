@@ -49,6 +49,7 @@ pub use visual_test_context::*;
 use crate::InspectorElementRegistry;
 use crate::asset_cache::CachedLoad;
 use crate::subscription::SingleSubscriberSet;
+use crate::MaterialTier;
 use crate::{
     AccessibilityDisplaySettings, Action, ActionBuildError, ActionRegistry, ActivationPolicy,
     ActivityGuard, Any, AnyView, AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox,
@@ -1059,6 +1060,8 @@ pub struct App {
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
     reduce_transparency: bool,
+    /// The highest material tier the app's windows draw ([`App::set_material_tier_cap`]).
+    material_tier_cap: MaterialTier,
     /// What the app follows of the OS's display settings ([`App::follow_os_display`]).
     os_display: OsDisplay,
     /// The app's override of the platform's gesture tuning, set by [`App::set_gesture_tuning`].
@@ -1217,6 +1220,7 @@ impl App {
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: startup_display.reduce_motion,
                 reduce_transparency: startup_display.reduce_transparency,
+                material_tier_cap: MaterialTier::Full,
                 os_display: OsDisplay {
                     last: accessibility_display,
                     motion: SetBy::Os,
@@ -1615,6 +1619,20 @@ impl App {
         self.os_display.transparency = SetBy::App;
         if self.reduce_transparency != reduce_transparency {
             self.reduce_transparency = reduce_transparency;
+            self.refresh_windows();
+        }
+    }
+
+    /// The highest material tier the app's windows draw. [`MaterialTier::Full`] unless the app lowers it.
+    pub fn material_tier_cap(&self) -> MaterialTier {
+        self.material_tier_cap
+    }
+
+    /// Caps how much of a backdrop material the app's windows draw, below what their GPU and the OS allow
+    /// ([`crate::tier`]): [`MaterialTier::Blur`] drops refraction, [`MaterialTier::Solid`] draws fallback colours.
+    pub fn set_material_tier_cap(&mut self, cap: MaterialTier) {
+        if self.material_tier_cap != cap {
+            self.material_tier_cap = cap;
             self.refresh_windows();
         }
     }

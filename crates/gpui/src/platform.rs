@@ -46,6 +46,7 @@ use crate::{
     ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window,
     WindowControlArea, hash, point, px, size,
 };
+use crate::GpuTier;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
 use anyhow::{Context as _, Result};
@@ -1564,6 +1565,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+
+    /// What the window's renderer draws of a backdrop material ([`crate::tier`]). A renderer that draws backdrops
+    /// reports its GPU's tier; until then the window draws every backdrop as its fallback colour.
+    fn gpu_tier(&self) -> GpuTier {
+        GpuTier::None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 

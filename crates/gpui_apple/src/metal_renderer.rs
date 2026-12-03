@@ -848,6 +848,11 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                // The window reports no GPU tier, so the scene draws every backdrop as its fallback quad and
+                // holds none for this renderer.
+                PrimitiveBatch::Backdrops(_) => {}
+                // Kinds newer than this renderer draw nothing.
+                _ => {}
             }
         }
 

@@ -6,6 +6,7 @@ use crate::{
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
+use crate::{GpuTier, PaintBackdrop};
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -71,6 +72,8 @@ pub(crate) struct TestWindowState {
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
     pub(crate) a11y: super::a11y::TestA11y,
+    gpu_tier: GpuTier,
+    backdrops: Vec<PaintBackdrop>,
 }
 
 #[derive(Clone)]
@@ -137,6 +140,8 @@ impl TestWindow {
             insets_callback: None,
             virtual_keyboard_requests: 0,
             haptics: Vec::new(),
+            gpu_tier: GpuTier::None,
+            backdrops: Vec::new(),
             virtual_keyboard_dismissals: 0,
             composition_ends: 0,
             moved_callback: None,
@@ -251,6 +256,16 @@ impl TestWindow {
 
     pub fn virtual_keyboard_dismissals(&self) -> usize {
         self.0.lock().virtual_keyboard_dismissals
+    }
+
+    /// Makes the window report `gpu_tier` from the next draw on, as a renderer that draws backdrops would.
+    pub fn set_gpu_tier(&self, gpu_tier: GpuTier) {
+        self.0.lock().gpu_tier = gpu_tier;
+    }
+
+    /// The backdrop materials in the last frame drawn, in drawing order. Solid ones are quads, so never here.
+    pub fn backdrops(&self) -> Vec<PaintBackdrop> {
+        self.0.lock().backdrops.clone()
     }
 
     /// The haptics GPUI played on this window, oldest first.
@@ -761,6 +776,7 @@ impl PlatformWindow for TestWindow {
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
+        state.backdrops.clone_from(&scene.backdrops);
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
@@ -819,6 +835,10 @@ impl PlatformWindow for TestWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
+    }
+
+    fn gpu_tier(&self) -> GpuTier {
+        self.0.lock().gpu_tier
     }
 
     fn window_decorations(&self) -> Decorations {
