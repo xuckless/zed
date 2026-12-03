@@ -10,6 +10,7 @@ mod native_view_state;
 mod platform;
 mod spring_animation;
 mod text_input;
+mod text_scale;
 mod window;
 
 use std::cell::{Cell, RefCell};

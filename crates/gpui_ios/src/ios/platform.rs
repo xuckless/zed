@@ -34,7 +34,8 @@ use objc2_foundation::{
 use objc2_ui_kit::{
     UIAccessibilityIsReduceMotionEnabled, UIAccessibilityIsReduceTransparencyEnabled,
     UIAccessibilityReduceMotionStatusDidChangeNotification,
-    UIAccessibilityReduceTransparencyStatusDidChangeNotification, UIApplication, UIPasteboard,
+    UIAccessibilityReduceTransparencyStatusDidChangeNotification, UIApplication,
+    UIContentSizeCategoryDidChangeNotification, UIPasteboard,
     UIScreenModeDidChangeNotification, UITextInputCurrentInputModeDidChangeNotification,
     UITraitEnvironment, UIUserInterfaceStyle, UIViewController,
 };
@@ -64,6 +65,8 @@ pub(crate) struct IosPlatformState {
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
     /// Observes the keyboard's input mode (a hardware layout or software keyboard language) changing.
     keyboard_layout_observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    /// Observes the preferred content size category (Dynamic Type) changing, once the app asks.
+    text_scale_observer: RefCell<Option<ProcessInfoObserver>>,
     /// Makes each window's accessibility adapter (`set_a11y_host`); none until the app's platform installs one.
     pub(super) a11y_host: RefCell<Option<super::A11yHostFactory>>,
 }
@@ -92,6 +95,7 @@ impl IosPlatform {
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
             keyboard_layout_observer: RefCell::new(None),
+            text_scale_observer: RefCell::new(None),
             a11y_host: RefCell::new(None),
         });
         let (sender, mut receiver) = mpsc::unbounded();
@@ -533,6 +537,29 @@ impl Platform for IosPlatform {
             // SAFETY: an observer this platform added.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(previous.as_ref()) };
         }
+    }
+
+    fn text_scale_factor(&self) -> f32 {
+        main_thread_marker().map_or(1., super::text_scale::text_scale_factor)
+    }
+
+    fn on_text_scale_factor_change(&self, mut callback: Box<dyn FnMut()>) {
+        // Flutter's FlutterViewController observes the same notification (`onUserSettingsChanged:`). The observer
+        // defers to the foreground executor, as the notifications above.
+        let observer = process_info::observe_notification(
+            NSNotificationCenter::defaultCenter(),
+            // SAFETY: UIKit's notification name, an immutable static.
+            unsafe { UIContentSizeCategoryDidChangeNotification },
+            &self.0.foreground_executor,
+            Box::new(move || {
+                if let Some(main_thread) = main_thread_marker() {
+                    let factor = super::text_scale::text_scale_factor(main_thread);
+                    log::info!("text scale factor {factor} (Dynamic Type)");
+                }
+                callback();
+            }),
+        );
+        self.0.text_scale_observer.replace(Some(observer));
     }
 
     fn thermal_state(&self) -> ThermalState {
