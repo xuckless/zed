@@ -101,6 +101,7 @@
 use crate::*;
 
 pub(crate) mod announce;
+mod aria_sets;
 pub(crate) mod debug;
 pub(crate) mod scroll;
 
@@ -452,8 +453,9 @@ impl A11yNodeBuilder {
     }
 
     /// What every node added this frame, pushed or a leaf, goes through once: the frame's records of it (its parent
-    /// here). To record more of a node, add a line.
-    fn on_add(&mut self, id: NodeId, _node: &mut accesskit::Node) {
+    /// here) and what GPUI fills in (its set size). To record more of a node, add a line.
+    fn on_add(&mut self, id: NodeId, node: &mut accesskit::Node) {
+        self.lift_set_size(node);
         if let Some(parent) = self.ids_stack.last() {
             self.parents.insert(id, *parent);
         }

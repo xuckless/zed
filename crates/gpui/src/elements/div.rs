@@ -1535,13 +1535,14 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the position in set of this element.
+    /// Set this item's position in its set, from 1, as ARIA's `aria-posinset`.
     fn aria_position_in_set(mut self, position: usize) -> Self {
         self.interactivity().aria.position_in_set = Some(position);
         self
     }
 
-    /// Set the size of set for this element.
+    /// Set the size of this item's set, as ARIA's `aria-setsize`: on the container, or on every item with a
+    /// position (it moves to their container, where AccessKit reads it).
     fn aria_size_of_set(mut self, size: usize) -> Self {
         self.interactivity().aria.size_of_set = Some(size);
         self
@@ -4047,8 +4048,9 @@ impl Interactivity {
         if let Some(level) = self.aria.level {
             node.set_level(level);
         }
+        // ARIA counts from 1, AccessKit from 0.
         if let Some(position) = self.aria.position_in_set {
-            node.set_position_in_set(position);
+            node.set_position_in_set(position.saturating_sub(1));
         }
         if let Some(size) = self.aria.size_of_set {
             node.set_size_of_set(size);
@@ -5985,6 +5987,15 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn test_write_a11y_info_aria_position_counts_from_one() {
+        let mut interactivity = Interactivity::default();
+        interactivity.aria.position_in_set = Some(1);
+        let mut node = accesskit::Node::new(accesskit::Role::ListItem);
+        interactivity.write_a11y_info(&mut node);
+        assert_eq!(node.position_in_set(), Some(0));
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
