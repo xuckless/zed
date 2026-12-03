@@ -19,7 +19,6 @@ use std::{
 };
 
 pub(crate) struct TestWindowState {
-    a11y_callbacks: Option<crate::A11yCallbacks>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -71,6 +70,7 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    pub(crate) a11y: super::a11y::TestA11y,
 }
 
 #[derive(Clone)]
@@ -96,11 +96,8 @@ impl HasDisplayHandle for TestWindow {
 
 impl TestWindow {
     pub(crate) fn simulate_accessibility_activation(&self) {
-        let callbacks = self.0.lock().a11y_callbacks.take();
-        if let Some(callbacks) = callbacks {
-            (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
-        }
+        // One adapter state for both entry points: see `TestA11y`.
+        self.simulate_a11y_activation();
     }
 
     pub(crate) fn new(
@@ -115,7 +112,6 @@ impl TestWindow {
             None => Arc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
-            a11y_callbacks: None,
             bounds: params.bounds,
             display,
             platform,
@@ -167,6 +163,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            a11y: Default::default(),
         })))
     }
     pub fn simulate_close(&self) {
@@ -427,7 +424,11 @@ impl TestWindow {
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
-        self.0.lock().a11y_callbacks = Some(callbacks);
+        self.0.lock().a11y.callbacks = Some(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.0.lock().a11y.tree_updates.push(tree_update);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {

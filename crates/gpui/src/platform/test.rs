@@ -1,3 +1,4 @@
+mod a11y;
 mod dispatcher;
 mod display;
 mod platform;
