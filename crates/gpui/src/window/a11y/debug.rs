@@ -271,6 +271,12 @@ fn node_to_json(
     if let Some(v) = node.orientation() {
         aria.insert("orientation".into(), json!(format!("{v:?}")));
     }
+    if let Some(v) = node.live() {
+        aria.insert("live".into(), json!(format!("{v:?}")));
+    }
+    if node.is_modal() {
+        aria.insert("modal".into(), json!(true));
+    }
 
     // Numeric properties.
     if let Some(v) = node.numeric_value() {

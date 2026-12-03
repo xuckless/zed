@@ -1571,6 +1571,14 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Make this element a live region: assistive technology reads its label (or value) out whenever it
+    /// changes, without moving focus there (`aria-live`). Descendants inherit it; `Live::Off` stops that.
+    /// For a one-off message, use [`Window::announce`](crate::Window::announce).
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
     /// Register a handler for an accessibility action on this element.
     /// The handler is called when a screen reader requests the given action.
     ///
@@ -2315,6 +2323,7 @@ pub(crate) struct AriaProperties {
     pub(crate) column_index: Option<usize>,
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
+    pub(crate) live: Option<accesskit::Live>,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -4038,6 +4047,9 @@ impl Interactivity {
         }
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
         }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);

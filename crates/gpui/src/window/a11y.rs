@@ -100,6 +100,7 @@
 
 use crate::*;
 
+pub(crate) mod announce;
 pub(crate) mod debug;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
@@ -158,6 +159,8 @@ pub(crate) struct A11y {
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
+    /// Messages passed to [`Window::announce`] that still show.
+    pub(crate) announcements: announce::Announcements,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
@@ -180,6 +183,7 @@ impl A11y {
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
+            announcements: announce::Announcements::default(),
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
         }
@@ -281,7 +285,8 @@ impl A11y {
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
-        let update = self.nodes.finalize();
+        let mut update = self.nodes.finalize();
+        self.announcements.attach(&mut update);
         self.debug.capture(
             &update,
             self.nodes.focus,

@@ -80,6 +80,7 @@ mod native_view;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
+pub use a11y::announce::{Assertiveness, LIVE_MESSAGE_DURATION};
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
 mod native_view_input;
