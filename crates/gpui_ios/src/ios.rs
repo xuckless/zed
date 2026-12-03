@@ -1,6 +1,7 @@
 //! UIKit-backed implementation details for the iOS GPUI platform.
 
 mod a11y_host;
+mod alert;
 mod application;
 mod display;
 mod events;

@@ -1301,11 +1301,11 @@ impl PlatformWindow for IosWindow {
     fn prompt(
         &self,
         _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
+        msg: &str,
+        detail: Option<&str>,
+        answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
+        Some(super::alert::present(&self.window, msg, detail, answers))
     }
 
     fn activate(&self) {
