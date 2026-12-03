@@ -654,6 +654,10 @@ impl Asset for ImageAssetLoader {
                 }
             };
 
+            // HDR files (and AVIF, which only the HDR decoder reads) first.
+            if let Some(image) = crate::hdr_image::decode_hdr(&bytes)? {
+                return Ok(Arc::new(image));
+            }
             if let Ok(format) = image::guess_format(&bytes) {
                 let data = match format {
                     ImageFormat::Gif => decode_gif_image(&bytes)?,

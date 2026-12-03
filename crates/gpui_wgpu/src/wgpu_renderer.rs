@@ -3136,6 +3136,7 @@ mod tests {
 
     mod backdrop;
     mod custom_material;
+    mod hdr_image;
     mod hdr_output;
     mod native_view_hole;
     use gpui::{

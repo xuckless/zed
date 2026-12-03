@@ -72,6 +72,8 @@ futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
+half = "2.4"
+heifer-isobmff = "0.11"
 http_client.workspace = true
 icu_segmenter.workspace = true
 image.workspace = true
@@ -88,6 +90,7 @@ chrono = { workspace = true, default-features = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
+rav1d = { package = "sqzer-rav1d", version = "0.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 regex = { workspace = true, default-features = true }
 refineable.workspace = true
 scheduler.workspace = true

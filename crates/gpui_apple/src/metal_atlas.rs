@@ -52,6 +52,7 @@ impl MetalAtlas {
             supports_shared_storage,
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
+            polychrome_hdr_textures: AtlasTextureList::default(),
             next_texture_generation: 0,
             next_frame_id: 0,
             in_flight_frames: Vec::new(),
@@ -101,6 +102,7 @@ struct MetalAtlasTextures {
     supports_shared_storage: bool,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    polychrome_hdr_textures: AtlasTextureList<MetalAtlasTexture>,
     next_texture_generation: u64,
     next_frame_id: u64,
     in_flight_frames: Vec<u64>,
@@ -153,6 +155,7 @@ impl AtlasBackend for MetalAtlasTextures {
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::PolychromeHdr => &mut self.polychrome_hdr_textures,
             AtlasTextureKind::Subpixel => unreachable!(),
         };
 
@@ -229,6 +232,7 @@ impl MetalAtlasTextures {
             let textures = match entry.texture_id.kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+                AtlasTextureKind::PolychromeHdr => &mut self.polychrome_hdr_textures,
                 AtlasTextureKind::Subpixel => unreachable!(),
             };
             if let Some(texture) = textures
@@ -260,6 +264,7 @@ impl MetalAtlasTextures {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+                AtlasTextureKind::PolychromeHdr => &mut self.polychrome_hdr_textures,
                 AtlasTextureKind::Subpixel => unreachable!(),
             };
 
@@ -309,6 +314,11 @@ impl MetalAtlasTextures {
                 usage = MTLTextureUsage::ShaderRead;
                 bytes_per_pixel = 4usize;
             }
+            AtlasTextureKind::PolychromeHdr => {
+                pixel_format = MTLPixelFormat::RGBA16Float;
+                usage = MTLTextureUsage::ShaderRead;
+                bytes_per_pixel = 8usize;
+            }
             AtlasTextureKind::Subpixel => unreachable!(),
         }
         let pixel_bytes = (size.width.0 as usize)
@@ -332,6 +342,7 @@ impl MetalAtlasTextures {
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::PolychromeHdr => &mut self.polychrome_hdr_textures,
             AtlasTextureKind::Subpixel => unreachable!(),
         };
 
@@ -366,6 +377,7 @@ impl MetalAtlasTextures {
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &self.monochrome_textures,
             AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            AtlasTextureKind::PolychromeHdr => &self.polychrome_hdr_textures,
             AtlasTextureKind::Subpixel => unreachable!(),
         };
         textures.textures.get(id.index as usize)?.as_ref()
@@ -476,6 +488,7 @@ impl<'a> AtlasUpload<'a> {
         let bytes_per_pixel = match kind {
             AtlasTextureKind::Monochrome => 1,
             AtlasTextureKind::Polychrome => 4,
+            AtlasTextureKind::PolychromeHdr => 8,
             AtlasTextureKind::Subpixel => unreachable!(),
         };
         let bytes_per_row = (size.width.0 as usize)
@@ -677,6 +690,7 @@ mod tests {
         for (kind, bytes_per_pixel) in [
             (AtlasTextureKind::Monochrome, 1),
             (AtlasTextureKind::Polychrome, 4),
+            (AtlasTextureKind::PolychromeHdr, 8),
         ] {
             let texture = state.backend.push_texture(
                 size(DevicePixels(8), DevicePixels(8)),
@@ -926,6 +940,7 @@ mod tests {
         AtlasKey::Image(gpui::RenderImageParams {
             image_id: gpui::ImageId(image_id),
             frame_index,
+            headroom: gpui::HeadroomStep::SDR,
         })
     }
 

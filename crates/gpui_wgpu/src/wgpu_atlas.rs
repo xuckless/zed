@@ -427,9 +427,11 @@ impl WgpuAtlasTextures {
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
+            AtlasTextureKind::PolychromeHdr => wgpu::TextureFormat::Rgba16Float,
         };
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::R8Unorm => 1usize,
+            wgpu::TextureFormat::Rgba16Float => 8usize,
             _ => 4usize,
         };
         let byte_size = (size.width.0 as usize)
@@ -547,6 +549,7 @@ struct WgpuAtlasStorage {
     monochrome_textures: AtlasTextureList<WgpuAtlasTexture>,
     subpixel_textures: AtlasTextureList<WgpuAtlasTexture>,
     polychrome_textures: AtlasTextureList<WgpuAtlasTexture>,
+    polychrome_hdr_textures: AtlasTextureList<WgpuAtlasTexture>,
 }
 
 impl ops::Index<AtlasTextureKind> for WgpuAtlasStorage {
@@ -556,6 +559,7 @@ impl ops::Index<AtlasTextureKind> for WgpuAtlasStorage {
             AtlasTextureKind::Monochrome => &self.monochrome_textures,
             AtlasTextureKind::Subpixel => &self.subpixel_textures,
             AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            AtlasTextureKind::PolychromeHdr => &self.polychrome_hdr_textures,
         }
     }
 }
@@ -566,6 +570,7 @@ impl ops::IndexMut<AtlasTextureKind> for WgpuAtlasStorage {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::PolychromeHdr => &mut self.polychrome_hdr_textures,
         }
     }
 }
@@ -586,6 +591,11 @@ impl WgpuAtlasStorage {
             || self.subpixel_textures.textures.iter().any(Option::is_some)
             || self
                 .polychrome_textures
+                .textures
+                .iter()
+                .any(Option::is_some)
+            || self
+                .polychrome_hdr_textures
                 .textures
                 .iter()
                 .any(Option::is_some)
@@ -628,6 +638,7 @@ impl WgpuAtlasTexture {
         match self.format {
             wgpu::TextureFormat::R8Unorm => 1,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => 4,
+            wgpu::TextureFormat::Rgba16Float => 8,
             _ => 4,
         }
     }
@@ -705,6 +716,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            headroom: gpui::HeadroomStep::SDR,
         });
         let size = Size {
             width: DevicePixels(1),
@@ -739,6 +751,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                headroom: gpui::HeadroomStep::SDR,
             })
         };
         let insert = |key: AtlasKey, size: Size<DevicePixels>| {
@@ -780,6 +793,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                headroom: gpui::HeadroomStep::SDR,
             })
         };
         let insert = |key: AtlasKey| {
@@ -849,10 +863,12 @@ mod tests {
         let wide_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            headroom: gpui::HeadroomStep::SDR,
         });
         let small_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(2),
             frame_index: 0,
+            headroom: gpui::HeadroomStep::SDR,
         });
 
         let wide_tile = atlas
@@ -896,6 +912,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                headroom: gpui::HeadroomStep::SDR,
             })
         };
         let insert = |key: AtlasKey, size: Size<DevicePixels>| {
@@ -948,10 +965,12 @@ mod tests {
         let keeper_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            headroom: gpui::HeadroomStep::SDR,
         });
         let transient_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(2),
             frame_index: 0,
+            headroom: gpui::HeadroomStep::SDR,
         });
         let small = Size {
             width: DevicePixels(32),
@@ -992,6 +1011,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(index + 1),
                 frame_index: 0,
+                headroom: gpui::HeadroomStep::SDR,
             });
             let tile = atlas
                 .get_or_insert_with(key, &mut || {
@@ -1006,6 +1026,7 @@ mod tests {
             atlas.remove(&AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(index + 1),
                 frame_index: 0,
+                headroom: gpui::HeadroomStep::SDR,
             }));
         }
 
@@ -1014,6 +1035,7 @@ mod tests {
                 AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(total + 1),
                     frame_index: 0,
+                    headroom: gpui::HeadroomStep::SDR,
                 }),
                 &mut || Ok(Some((tiny, Cow::Borrowed(&[255u8, 0, 0, 255])))),
             )?

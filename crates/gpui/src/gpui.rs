@@ -40,6 +40,7 @@ mod elements;
 mod executor;
 mod geometry;
 mod hdr;
+mod hdr_image;
 mod gestures;
 mod global;
 mod input;
@@ -139,6 +140,7 @@ pub use elements::*;
 pub use executor::*;
 pub use geometry::*;
 pub use hdr::*;
+pub use hdr_image::{HdrImage, HdrImageError, HeadroomStep, tone_map};
 pub use gestures::*;
 pub use global::*;
 pub use gpui_macros::{

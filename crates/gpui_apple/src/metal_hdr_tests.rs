@@ -193,3 +193,90 @@ fn brightness_rows() {
         );
     }
 }
+
+/// An HDR image (three times SDR white) painted on a window with headroom 4 on an EDR display: a float surface
+/// draws it from an `Rgba16Float` tile past white (extended sRGB 1.612), an SDR one from the 8-bit rendition, tone
+/// mapped onto white (patch 0162).
+#[test]
+fn hdr_tile_rows() {
+    use gpui::{
+        AtlasKey, AtlasTextureKind, HdrImage, HeadroomStep, PlatformAtlas, PolychromeSprite,
+        RenderImage, RenderImageParams,
+    };
+    let image = RenderImage::from_hdr(
+        // As big as the sprite, so the centre texel is read unfiltered.
+        HdrImage::from_linear(16, 16, &[[3.0, 3.0, 3.0, 1.0]; 256]).expect("16 x 16 pixels"),
+    );
+    // (name, range, atlas texture kind, red read back)
+    let rows = [
+        (
+            "an SDR window",
+            DynamicRange::Standard,
+            AtlasTextureKind::Polychrome,
+            1.0,
+        ),
+        (
+            "an HDR window",
+            DynamicRange::High,
+            AtlasTextureKind::PolychromeHdr,
+            1.612,
+        ),
+    ];
+    for (name, range, kind, expected) in rows {
+        let mut renderer =
+            MetalRenderer::new_headless_with_range(Default::default(), range).expect("a Metal device");
+        let headroom = HeadroomStep::from_headroom(range.headroom(4.0));
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+            headroom,
+        });
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((
+                    image.size(0),
+                    image.tile_bytes(0, headroom).expect("frame 0"),
+                )))
+            })
+            .expect("inserted")
+            .expect("a tile");
+        assert_eq!(tile.texture_id.kind, kind, "{name}");
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(SIZE as f32), ScaledPixels(SIZE as f32)),
+        );
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+        let frame = size(DevicePixels(SIZE), DevicePixels(SIZE));
+        let red = match range {
+            DynamicRange::Standard => {
+                let image = renderer
+                    .render_scene_to_image(&scene, frame)
+                    .expect("rendered");
+                image.get_pixel(SIZE as u32 / 2, SIZE as u32 / 2).0[0] as f32 / 255.
+            }
+            DynamicRange::High => {
+                let centre = (SIZE / 2 * SIZE + SIZE / 2) as usize;
+                renderer
+                    .render_scene_to_rgba_f32(&scene, frame)
+                    .expect("rendered")[centre][0]
+            }
+        };
+        println!("{name}: {red}");
+        assert!(
+            (red - expected).abs() <= 0.005,
+            "{name}: read {red}, expected {expected}"
+        );
+    }
+}

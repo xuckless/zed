@@ -6,6 +6,7 @@ use crate::Inspector;
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
+use crate::{AtlasTextureKind, HeadroomStep};
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
@@ -1263,6 +1264,31 @@ impl Frame {
 
 const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
+/// An HDR tile being tone mapped off the main thread, or made and waiting for the frame that uploads it.
+enum ToneMap {
+    Making,
+    Made(Vec<u8>),
+}
+
+/// HDR image tiles tone mapped on the background executor (patch 0162): a frame that wants a tile the window
+/// doesn't hold paints a stand-in ([`stand_in`]) and asks for it; after the frame the window starts the tone map,
+/// one per image at a time, and refreshes when it is made.
+#[derive(Default)]
+struct HdrToneMaps {
+    tiles: FxHashMap<RenderImageParams, ToneMap>,
+    /// Asked for by the frame being drawn.
+    asked: Vec<(RenderImageParams, Arc<RenderImage>)>,
+}
+
+/// The tile an HDR image paints while the one for `wanted` is made: of the headrooms the window holds tiles for
+/// (`resident`) and the SDR rendition (always cheap to upload), the nearest to `wanted`, the dimmer on a tie.
+fn stand_in(wanted: HeadroomStep, resident: impl Iterator<Item = HeadroomStep>) -> HeadroomStep {
+    resident
+        .chain([HeadroomStep::SDR])
+        .min_by_key(|step| (step.0.abs_diff(wanted.0), step.0))
+        .unwrap_or(HeadroomStep::SDR)
+}
+
 struct ResidentImageTile {
     texture_id: AtlasTextureId,
     bytes: usize,
@@ -1298,18 +1324,23 @@ impl WindowImageAtlasCache {
     fn record_painted(
         &mut self,
         data: &Arc<RenderImage>,
-        frame_index: usize,
+        params: RenderImageParams,
         texture_id: AtlasTextureId,
         bytes: usize,
     ) {
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
+        // An HDR tile is kept while unpainted like an 8-bit one, within the budget; once a frame paints one for
+        // another headroom, those for the old headrooms go.
+        if params.headroom != HeadroomStep::SDR {
+            for (old, tile) in &mut self.resident_tiles {
+                if old.image_id == params.image_id && old.headroom != HeadroomStep::SDR {
+                    tile.evict_when_inactive = true;
+                }
+            }
+        }
         let evict_when_inactive =
             frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
         self.resident_tiles.insert(
@@ -1330,11 +1361,19 @@ impl WindowImageAtlasCache {
         rendered_painted: &[RenderImageParams],
         next_painted: &[RenderImageParams],
     ) {
-        for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
+        // Every frame's 8-bit tile, and the HDR tiles resident for any headroom.
+        let hdr_tiles = self
+            .resident_tiles
+            .keys()
+            .filter(|params| params.image_id == data.id && params.headroom != HeadroomStep::SDR)
+            .copied()
+            .collect::<Vec<_>>();
+        let sdr_tiles = (0..data.frame_count()).map(|frame_index| RenderImageParams {
+            image_id: data.id,
+            frame_index,
+            headroom: HeadroomStep::SDR,
+        });
+        for params in sdr_tiles.chain(hdr_tiles) {
             if rendered_painted.contains(&params) || next_painted.contains(&params) {
                 if let Some(tile) = self.resident_tiles.get_mut(&params) {
                     tile.evict_when_inactive = true;
@@ -1501,6 +1540,7 @@ pub struct Window {
     last_window_bounds: WindowBounds,
     sprite_atlas: Arc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
+    hdr_tone_maps: HdrToneMaps,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
@@ -2825,6 +2865,7 @@ impl Window {
             last_window_bounds: window_bounds,
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+            hdr_tone_maps: HdrToneMaps::default(),
             last_atlas_scale_factor: scale_factor,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
@@ -4613,6 +4654,42 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        // HDR tiles: those made that this frame didn't upload are stale; those it asked for are made off the main
+        // thread, one per image at a time, and the window draws again when one is made.
+        let tone_maps = &mut self.hdr_tone_maps;
+        tone_maps
+            .tiles
+            .retain(|_, tile| matches!(tile, ToneMap::Making));
+        for (params, image) in mem::take(&mut tone_maps.asked) {
+            let tiles = &mut self.hdr_tone_maps.tiles;
+            if tiles
+                .keys()
+                .any(|making| making.image_id == params.image_id)
+            {
+                continue;
+            }
+            tiles.insert(params, ToneMap::Making);
+            let tone_map = cx.background_executor().spawn(async move {
+                image
+                    .tile_bytes(params.frame_index, params.headroom)
+                    .map(Cow::into_owned)
+            });
+            self.spawn(cx, async move |cx| {
+                let made = tone_map.await;
+                cx.update(|window, _| {
+                    match made {
+                        Some(bytes) => window
+                            .hdr_tone_maps
+                            .tiles
+                            .insert(params, ToneMap::Made(bytes)),
+                        None => window.hdr_tone_maps.tiles.remove(&params),
+                    };
+                    window.refresh();
+                })
+                .ok();
+            })
+            .detach();
+        }
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -6383,25 +6460,57 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
+        // An HDR image on an HDR window paints tone mapped to the window's headroom (docs/hdr.md), off the main
+        // thread: until its tile is made, a stand-in paints.
+        let wanted = RenderImageParams {
             image_id: data.id,
             frame_index,
+            headroom: match data.hdr() {
+                Some(_) => HeadroomStep::from_headroom(self.hdr_headroom()),
+                None => HeadroomStep::SDR,
+            },
+        };
+        let resident = &self.image_atlas_cache.resident_tiles;
+        let headroom = match self.hdr_tone_maps.tiles.get(&wanted) {
+            _ if wanted.headroom == HeadroomStep::SDR || resident.contains_key(&wanted) => {
+                wanted.headroom
+            }
+            Some(ToneMap::Made(_)) => wanted.headroom,
+            state @ (Some(ToneMap::Making) | None) => {
+                if state.is_none() {
+                    self.hdr_tone_maps.asked.push((wanted, data.clone()));
+                }
+                let held = resident.keys().filter(|params| {
+                    params.image_id == wanted.image_id && params.frame_index == frame_index
+                });
+                stand_in(wanted.headroom, held.map(|params| params.headroom))
+            }
+        };
+        let params = RenderImageParams { headroom, ..wanted };
+        let mut made = match self.hdr_tone_maps.tiles.get(&params) {
+            Some(ToneMap::Made(_)) => self.hdr_tone_maps.tiles.remove(&params),
+            Some(ToneMap::Making) | None => None,
         };
         let frame_size = data.size(frame_index);
+        let key = AtlasKey::from(params);
+        let bytes_per_pixel = match key.texture_kind() {
+            AtlasTextureKind::PolychromeHdr => 8,
+            _ => 4,
+        };
         let tile_bytes = (frame_size.width.0.max(0) as usize)
             .saturating_mul(frame_size.height.0.max(0) as usize)
-            .saturating_mul(4);
+            .saturating_mul(bytes_per_pixel);
 
         let tile = self
             .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
+            .get_or_insert_with(key, &mut || {
+                let bytes = match made.take() {
+                    Some(ToneMap::Made(bytes)) => Cow::Owned(bytes),
+                    Some(ToneMap::Making) | None => data
+                        .tile_bytes(frame_index, headroom)
+                        .expect("It's the caller's job to pass a valid frame index"),
+                };
+                Ok(Some((frame_size, bytes)))
             })?
             .expect("Callback above only returns Some");
 
@@ -6415,7 +6524,7 @@ impl Window {
 
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
+            .record_painted(&data, params, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6538,6 +6647,7 @@ impl Window {
             .contains(&AtlasKey::from(RenderImageParams {
                 image_id,
                 frame_index,
+                headroom: HeadroomStep::SDR,
             }))
     }
 
@@ -6550,6 +6660,7 @@ impl Window {
                     &RenderImageParams {
                         image_id: data.id,
                         frame_index,
+                        headroom: HeadroomStep::SDR,
                     }
                     .into(),
                 )
@@ -12922,22 +13033,24 @@ mod tests {
         let params_a = crate::RenderImageParams {
             image_id: image_a.id,
             frame_index: 0,
+            headroom: crate::HeadroomStep::SDR,
         };
         let params_b = crate::RenderImageParams {
             image_id: image_b.id,
             frame_index: 0,
+            headroom: crate::HeadroomStep::SDR,
         };
 
         let tile_a = atlas
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
-        cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
+        cache.record_painted(&image_a, params_a, tile_a.texture_id, 8 * 8 * 4);
         cache.finish_frame(&atlas, &[params_a]);
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
-        cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
+        cache.record_painted(&image_b, params_b, tile_b.texture_id, 8 * 8 * 4);
         cache.finish_frame(&atlas, &[params_b]);
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
@@ -13077,6 +13190,109 @@ mod tests {
                     .size(px(32.)),
                 )
             })
+        }
+    }
+
+    #[test]
+    fn an_hdr_image_stands_in_with_the_nearest_tile_it_holds() {
+        let step = |headroom: f32| crate::HeadroomStep::from_headroom(headroom);
+        // (name, the headroom wanted, the headrooms held, the stand-in).
+        let rows = [
+            (
+                "nothing held: the SDR rendition",
+                step(4.),
+                vec![],
+                crate::HeadroomStep::SDR,
+            ),
+            (
+                "the nearest held",
+                step(4.),
+                vec![step(2.), step(3.)],
+                step(3.),
+            ),
+            (
+                "brighter if nearer",
+                step(2.),
+                vec![step(2.5), step(8.)],
+                step(2.5),
+            ),
+            // A quarter stop above and below.
+            (
+                "the dimmer on a tie",
+                step(2.),
+                vec![step(2.4), step(1.7)],
+                step(1.7),
+            ),
+        ];
+        for (name, wanted, held, expected) in rows {
+            assert_eq!(
+                super::stand_in(wanted, held.into_iter()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn hdr_tiles_are_tone_mapped_off_the_main_thread_and_kept(cx: &mut TestAppContext) {
+        let pixels = [[4.0, 4.0, 4.0, 1.0]; 4];
+        let hdr = crate::HdrImage::from_linear(2, 2, &pixels).expect("four pixels");
+        let image = Arc::new(RenderImage::from_hdr(hdr));
+        let options = crate::WindowOptions {
+            dynamic_range: crate::DynamicRange::High,
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(options, |_, cx| {
+                    cx.new(|_| AtlasTestView {
+                        image: None,
+                        frame_index: Rc::new(Cell::new(0)),
+                        cached_child: None,
+                    })
+                })
+            })
+            .unwrap();
+        cx.test_window(window.into()).set_display_headroom(4.0);
+        let hdr = crate::HeadroomStep::from_headroom(4.0);
+        // (name, whether the image shows, whether tone maps finish before the frame, the headroom it paints at).
+        let rows = [
+            (
+                "the first frame paints the SDR rendition",
+                true,
+                false,
+                Some(crate::HeadroomStep::SDR),
+            ),
+            ("once made, the HDR tile paints", true, true, Some(hdr)),
+            ("a frame without the image", false, true, None),
+            (
+                "back in view, the kept tile paints at once",
+                true,
+                false,
+                Some(hdr),
+            ),
+        ];
+        for (name, shown, finish, expected) in rows {
+            if finish {
+                cx.run_until_parked();
+            }
+            window
+                .update(cx, |view, _, cx| {
+                    view.image = shown.then(|| image.clone());
+                    cx.notify();
+                })
+                .unwrap();
+            let any_window: AnyWindowHandle = window.into();
+            let painted = any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    let mut painted = window.rendered_frame.painted_images.iter();
+                    painted
+                        .find(|params| params.image_id == image.id)
+                        .map(|params| params.headroom)
+                })
+                .unwrap();
+            assert_eq!(painted, expected, "{name}");
         }
     }
 

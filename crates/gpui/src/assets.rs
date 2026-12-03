@@ -1,4 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
+use crate::{DevicePixels, HdrImage, HeadroomStep, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
 pub struct RenderImageParams {
     pub image_id: ImageId,
     pub frame_index: usize,
+    /// The headroom an HDR image's tile is tone mapped to; [`HeadroomStep::SDR`] for the 8-bit frame.
+    pub headroom: HeadroomStep,
 }
 
 /// A cached and processed image, in BGRA format
@@ -46,6 +48,8 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    /// The HDR source of an HDR image; `data` then holds its SDR rendition.
+    hdr: Option<HdrImage>,
 }
 
 impl PartialEq for RenderImage {
@@ -65,6 +69,32 @@ impl RenderImage {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data: data.into(),
+            hdr: None,
+        }
+    }
+
+    /// An HDR image: painted tone mapped to the window's headroom, and as its SDR rendition on SDR windows.
+    pub fn from_hdr(image: HdrImage) -> Self {
+        let sdr = Frame::new(image.sdr_bgra8());
+        Self {
+            hdr: Some(image),
+            ..Self::new(SmallVec::from_elem(sdr, 1))
+        }
+    }
+
+    /// The HDR source of an HDR image.
+    pub fn hdr(&self) -> Option<&HdrImage> {
+        self.hdr.as_ref()
+    }
+
+    /// The bytes of a frame's atlas tile for `headroom`: the 8-bit BGRA frame for [`HeadroomStep::SDR`] (and for
+    /// any image without HDR), else `Rgba16Float` texels of the HDR image tone mapped to that headroom.
+    pub fn tile_bytes(&self, frame_index: usize, headroom: HeadroomStep) -> Option<Cow<'_, [u8]>> {
+        match &self.hdr {
+            Some(hdr) if headroom != HeadroomStep::SDR => {
+                Some(Cow::Owned(hdr.atlas_rgba16f(headroom)))
+            }
+            _ => self.as_bytes(frame_index).map(Cow::Borrowed),
         }
     }
 

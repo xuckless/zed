@@ -37,6 +37,7 @@ pub(crate) type PlatformScreenCaptureFrame = ();
 pub(crate) type PlatformScreenCaptureFrame =
     objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
 
+use crate::GpuTier;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
@@ -46,7 +47,6 @@ use crate::{
     ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window,
     WindowControlArea, hash, point, px, size,
 };
-use crate::GpuTier;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
 use anyhow::{Context as _, Result};
@@ -1989,6 +1989,10 @@ impl AtlasKey {
                 }
             }
             AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
+            // An HDR image's tile above SDR is tone mapped to a headroom and stored as float (docs/hdr.md).
+            AtlasKey::Image(params) if params.headroom != crate::HeadroomStep::SDR => {
+                AtlasTextureKind::PolychromeHdr
+            }
             AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
         }
     }
@@ -2154,6 +2158,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
         let bytes_per_pixel = match kind {
             AtlasTextureKind::Monochrome => 1,
             AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+            AtlasTextureKind::PolychromeHdr => 8,
         };
         let bytes = (size.width.0.max(0) as usize)
             .saturating_mul(size.height.0.max(0) as usize)
@@ -2281,6 +2286,8 @@ pub enum AtlasTextureKind {
     Monochrome = 0,
     Polychrome = 1,
     Subpixel = 2,
+    /// `Rgba16Float` HDR image tiles (docs/hdr.md), only ever used by HDR images on HDR windows.
+    PolychromeHdr = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3866,6 +3873,10 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
+        // HDR files (and AVIF) are found by their bytes, whatever format they were given as.
+        if let Some(image) = crate::hdr_image::decode_hdr(&self.bytes)? {
+            return Ok(Arc::new(image));
+        }
         let frames = match self.format {
             ImageFormat::Gif => decode_gif_image(&self.bytes)?,
             ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
@@ -4081,6 +4092,7 @@ mod atlas_tests {
         AtlasKey::Image(RenderImageParams {
             image_id: crate::ImageId(image_id),
             frame_index: 0,
+            headroom: crate::HeadroomStep::SDR,
         })
     }
 
