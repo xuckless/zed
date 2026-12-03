@@ -1572,6 +1572,61 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Say that activating this element opens a popup of the given kind (`aria-haspopup`): a menu button's
+    /// `HasPopup::Menu`, a select's or combobox's `HasPopup::Listbox`, a date field's `HasPopup::Dialog`.
+    fn aria_has_popup(mut self, has_popup: accesskit::HasPopup) -> Self {
+        self.interactivity().aria.form.has_popup = Some(has_popup);
+        self
+    }
+
+    /// Say how a text field or combobox completes what is typed (`aria-autocomplete`): `AutoComplete::List`
+    /// when it filters a list of suggestions, `Inline` when it completes the text in place, `Both`.
+    fn aria_autocomplete(mut self, auto_complete: accesskit::AutoComplete) -> Self {
+        self.interactivity().aria.form.auto_complete = Some(auto_complete);
+        self
+    }
+
+    /// Mark the value of this form control as invalid (`aria-invalid="true"`). Say why with
+    /// [`aria_description`][Self::aria_description].
+    fn aria_invalid(mut self, invalid: bool) -> Self {
+        self.interactivity().aria.form.invalid = invalid;
+        self
+    }
+
+    /// Mark this form control as one the user must fill in (`aria-required`).
+    fn aria_required(mut self, required: bool) -> Self {
+        self.interactivity().aria.form.required = required;
+        self
+    }
+
+    /// Mark this control as disabled (`aria-disabled`): assistive technology reads it as unavailable and offers no
+    /// action on it.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.form.disabled = disabled;
+        self
+    }
+
+    /// Mark this element as busy (`aria-busy`): its content is loading or changing, so assistive technology waits
+    /// before reading it (a list fetching its rows).
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.form.busy = busy;
+        self
+    }
+
+    /// Mark this element as modal (`aria-modal`): a dialog or sheet the user must close before using the rest of
+    /// the window.
+    fn aria_modal(mut self, modal: bool) -> Self {
+        self.interactivity().aria.form.modal = modal;
+        self
+    }
+
+    /// Hide this element and its subtree from assistive technology (`aria-hidden`), while it stays on screen: a
+    /// decoration, or content that is closing.
+    fn aria_hidden(mut self, hidden: bool) -> Self {
+        self.interactivity().aria.form.hidden = hidden;
+        self
+    }
+
     /// Make this element a live region: assistive technology reads its label (or value) out whenever it
     /// changes, without moving focus there (`aria-live`). Descendants inherit it; `Live::Off` stops that.
     /// For a one-off message, use [`Window::announce`](crate::Window::announce).
@@ -2325,6 +2380,7 @@ pub(crate) struct AriaProperties {
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
     pub(crate) live: Option<accesskit::Live>,
+    pub(crate) form: crate::window::a11y::form::FormProperties,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -4070,6 +4126,7 @@ impl Interactivity {
         if let Some(live) = self.aria.live {
             node.set_live(live);
         }
+        self.aria.form.write(node);
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }

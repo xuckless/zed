@@ -103,6 +103,9 @@ use crate::*;
 pub(crate) mod activation;
 pub(crate) mod announce;
 mod aria_sets;
+pub(crate) mod form;
+#[cfg(test)]
+mod form_tests;
 pub(crate) mod password;
 mod set_value;
 pub use password::PASSWORD_MASKING_CHARACTER;
