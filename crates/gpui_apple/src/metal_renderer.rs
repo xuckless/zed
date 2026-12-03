@@ -42,6 +42,9 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
+#[path = "metal_backdrop.rs"]
+mod backdrop;
+
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
 
@@ -139,6 +142,7 @@ pub struct MetalRenderer {
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    backdrops: backdrop::Backdrops,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -362,6 +366,7 @@ impl MetalRenderer {
             false,
         )?;
 
+        let backdrops = backdrop::Backdrops::new(&device, &library)?;
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
@@ -407,6 +412,7 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            backdrops,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -499,6 +505,11 @@ impl MetalRenderer {
                     "premultiplied, native views show through"
                 }
             );
+        }
+        // A backdrop copies what the frame drew under it out of the drawable, so a window that shows one keeps its
+        // drawables readable from then on.
+        if !scene.backdrops.is_empty() && layer.framebufferOnly() {
+            layer.setFramebufferOnly(false);
         }
         let with_transaction = self.presents_with_transaction || places_native_views;
         if layer.presentsWithTransaction() != with_transaction {
@@ -744,11 +755,12 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
-        let command_encoder = new_command_encoder_for_texture(
+        let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
             texture,
             &depth_texture,
             viewport_size,
+            MTLLoadAction::Clear,
             MTLClearColor {
                 red: 0.,
                 green: 0.,
@@ -757,22 +769,11 @@ impl MetalRenderer {
             },
         )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
+        bind_globals(&command_encoder, &viewport_size, &depth_scale);
 
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        // Each pass segment a backdrop batch ends draws its own opaque quads (metal_backdrop.rs).
+        let quads_below = backdrop::quads_below(&scene.quads, scene.backdrops.first());
+        self.draw_opaque_quads(0..quads_below, instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
@@ -848,9 +849,22 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
-                // The window reports no GPU tier, so the scene draws every backdrop as its fallback quad and
-                // holds none for this renderer.
-                PrimitiveBatch::Backdrops(_) => {}
+                PrimitiveBatch::Backdrops(range) => {
+                    let next_quads = quad_cursor as usize
+                        ..backdrop::quads_below(&scene.quads, scene.backdrops.get(range.end));
+                    command_encoder = self.draw_backdrops(
+                        range,
+                        scene,
+                        instance_bindings,
+                        command_encoder,
+                        &command_buffer,
+                        texture,
+                        viewport_size,
+                        depth_scale,
+                        next_quads,
+                        znear,
+                    )?;
+                }
                 // Kinds newer than this renderer draw nothing.
                 _ => {}
             }
@@ -896,19 +910,20 @@ impl MetalRenderer {
 
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        let quad_count_value = quads.end as u32;
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
+        // The shader draws front to back from quad_count - 1, so the range's instances are its quads.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&instance_bindings.quads.buffer),
@@ -924,7 +939,7 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                quads.len(),
                 0,
             );
         }
@@ -1321,6 +1336,7 @@ fn new_command_encoder_for_texture(
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
+    load_action: MTLLoadAction,
     clear_color: MTLClearColor,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
@@ -1332,7 +1348,7 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
+    color_attachment.setLoadAction(load_action);
     color_attachment.setClearColor(clear_color);
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
@@ -1354,6 +1370,28 @@ fn new_command_encoder_for_texture(
         zfar: 1.0,
     });
     Ok(command_encoder)
+}
+
+/// Binds the values every vertex shader of a pass reads; each pass segment binds them again.
+fn bind_globals(
+    command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    viewport_size: &Size<DevicePixels>,
+    depth_scale: &f32,
+) {
+    // SAFETY: Metal copies both values, which match every vertex shader's
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(viewport_size).cast(),
+            mem::size_of_val(viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(depth_scale).cast(),
+            mem::size_of_val(depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
+    }
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1454,6 +1492,7 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    backdrops: InstanceBinding,
 }
 
 fn write_instances(
@@ -1493,6 +1532,7 @@ fn write_instances(
                 content_mask: native_view.content_mask,
             }
         }))?,
+        backdrops: writer.write(&scene.backdrops)?,
     })
 }
 

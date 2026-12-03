@@ -1,0 +1,221 @@
+// Ported from the owner's glass shader (private) @ 8bba8d9 (shader.ts: sdgBox, bend, hit, tent, back, finish and
+// the build mode); the Parallax owner's own code, contributed under Apache-2.0.
+//
+// The backdrop material: glass and frost drawn from what the renderer drew before it. Compiled together with
+// shaders.metal (build.rs stitches the two into one library), so it uses that file's helpers and the generated
+// scene.h types. Two stages:
+//
+//   backdrop_downsample   one Dual Kawase step of the blur pyramid: level i + 1 from level i. Runs once per backdrop
+//                         batch, only for the levels the batch's widest frost reads.
+//   backdrop_material     one backdrop: the owner's glass mode for a single pane (no smooth union: groups come with
+//                         backdrop groups), scissored to its bounds by the vertex stage.
+//
+// Lengths are device pixels: the scene scales a material's lengths before it reaches the renderer, so the owner's
+// `uDpr` is 1 here and the constant widths of the rim (the hairline, the dark edge) are device pixels. The maths
+// follows the wgpu port (patch 0151, shaders_material.wgsl) line for line, so both match the shared goldens: grain
+// hashes the pixel with integers, `luminosity` (not in the source) shifts the brightness to the tint's.
+// Dropped from the original: the shadow (GPUI draws box shadows), stain across overlapping panes, layers, the ink
+// canvas, water drops, damage, pulses, the held touch and the lamp (glow comes in a later patch).
+
+// What the shaders read of a `PaintBackdrop` (gpui's material.rs): 152 bytes, rows packed at 4-byte alignment as
+// Rust lays them out. metal_backdrop.rs checks the size.
+struct BackdropMaterialRows {
+  packed_float4 shape;   // bezel, curve, depth, soft
+  packed_float4 optics;  // ior, dispersion, gap, frost
+  packed_float4 show;    // milk, stain, saturation, luminosity
+  packed_float4 surface; // grain, edge, shine, opacity
+  Hsla tint;
+  Hsla fallback;
+};
+
+struct BackdropInstance {
+  uint order;
+  ushort tier;
+  ushort corner_shape;
+  Bounds_ScaledPixels bounds;
+  ContentMask_ScaledPixels content_mask;
+  Corners_ScaledPixels corner_radii;
+  BackdropMaterialRows material;
+};
+
+// MaterialTier::Full; Blur draws frost and colour only.
+constant ushort BACKDROP_TIER_FULL = 2;
+
+struct BackdropFragmentInput {
+  float4 position [[position]];
+  uint backdrop_id [[flat]];
+};
+
+constexpr sampler pyramid_sampler(filter::linear, mip_filter::linear, address::clamp_to_edge);
+
+// A triangle that covers the viewport.
+struct FullscreenVertex {
+  float4 position [[position]];
+};
+
+vertex FullscreenVertex backdrop_fullscreen_vertex(uint vertex_id [[vertex_id]]) {
+  float2 corner = float2(float((vertex_id << 1) & 2u), float(vertex_id & 2u));
+  return FullscreenVertex{float4(corner * 2. - 1., 0., 1.)};
+}
+
+// shader.ts, mode 2: 4 × centre + 4 diagonal taps one source texel out, / 8, into the next level. The taps stay
+// inside the captured part of the source level (`content`, in its texels), as the owner's clamp to edge does for a
+// whole texture: beyond it the pyramid holds an older capture.
+fragment float4 backdrop_downsample_fragment(
+    FullscreenVertex input [[stage_in]],
+    texture2d<float> source [[texture(BackdropInputIndex_Source)]],
+    constant float2 *content [[buffer(BackdropInputIndex_Uniforms)]]) {
+  float2 source_size = float2(source.get_width(), source.get_height());
+  float2 uv = input.position.xy / (source_size * .5);
+  float2 texel = 1. / source_size, lo = .5 * texel, hi = (*content - .5) * texel;
+  float3 c = source.sample(pyramid_sampler, clamp(uv, lo, hi), level(0.)).rgb * 4.
+      + source.sample(pyramid_sampler, clamp(uv + texel, lo, hi), level(0.)).rgb
+      + source.sample(pyramid_sampler, clamp(uv - texel, lo, hi), level(0.)).rgb
+      + source.sample(pyramid_sampler, clamp(uv + float2(texel.x, -texel.y), lo, hi), level(0.)).rgb
+      + source.sample(pyramid_sampler, clamp(uv + float2(-texel.x, texel.y), lo, hi), level(0.)).rgb;
+  return float4(c / 8., 1.);
+}
+
+vertex BackdropFragmentInput backdrop_material_vertex(
+    uint vertex_id [[vertex_id]], uint backdrop_id [[instance_id]],
+    constant BackdropInstance *backdrops [[buffer(BackdropInputIndex_Backdrops)]],
+    constant Size_DevicePixels *viewport_size [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  BackdropInstance backdrop = backdrops[backdrop_id];
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  ClippedVertex clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask.bounds);
+  return BackdropFragmentInput{to_device_position_impl(clipped.position, viewport_size), backdrop_id};
+}
+
+// Rounded box: distance in x, unit gradient in yz. Analytic, so the normal costs nothing extra.
+float3 backdrop_sdg_box(float2 p, float2 b, float radius) {
+  float r = min(radius, min(b.x, b.y));
+  float2 w = abs(p) - (b - r), s = float2(p.x < 0. ? -1. : 1., p.y < 0. ? -1. : 1.);
+  float g = max(w.x, w.y);
+  float2 q = max(w, 0.);
+  float l = length(q);
+  if (g > 0.) return float3(l - r, s * q / l);
+  return float3(g - r, s * (w.x > w.y ? float2(1., 0.) : float2(0., 1.)));
+}
+
+// Snell at the curved top face, then at the flat back face, then straight through the air gap.
+float2 backdrop_bend(float3 n, float ior, float thick, float gap) {
+  float3 r1 = refract(float3(0., 0., -1.), n, 1. / ior);
+  float2 dir = r1.xy / max(-r1.z, .2);
+  float2 off = dir * thick;
+  float3 r2 = refract(r1, float3(0., 0., 1.), ior);
+  if (r2.z < 0.) dir = r2.xy / max(-r2.z, .2);
+  return off + dir * gap;
+}
+
+// Integer hash of a pixel (pcg2d, Jarzynski and Olano, "Hash Functions for GPU Rendering", JCGT 2020): the same grain
+// on every backend, where the source's `fract(sin(..))` depends on the GPU's sine. As the wgpu port (patch 0151).
+float2 backdrop_grain_noise(float2 p) {
+  uint2 v = uint2(int2(floor(p))) * 1664525u + 1013904223u;
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v = v ^ (v >> 16u);
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v = v ^ (v >> 16u);
+  return float2(v >> 8u) / 16777216.;
+}
+
+// One level of the pyramid at frame pixel `q`, never past what was captured.
+float3 backdrop_level(texture2d<float> pyramid, constant BackdropUniforms *u, float2 q, float l) {
+  float scale = exp2(l);
+  float2 size = float2(u->size[0], u->size[1]);
+  float2 valid = ceil(float2(u->content[0], u->content[1]) / scale);
+  float2 p = clamp((q - float2(u->origin[0], u->origin[1])) / scale, float2(.5), valid - .5);
+  return pyramid.sample(pyramid_sampler, p * scale / size, level(l)).rgb;
+}
+
+// Frost reads the pyramid: a 4-tap tent on one level.
+float3 backdrop_tent(texture2d<float> pyramid, constant BackdropUniforms *u, float2 q, float l) {
+  float t = exp2(l) * .75;
+  return (backdrop_level(pyramid, u, q + t, l) + backdrop_level(pyramid, u, q - t, l)
+        + backdrop_level(pyramid, u, q + float2(t, -t), l) + backdrop_level(pyramid, u, q + float2(-t, t), l)) * .25;
+}
+
+// The backdrop at frame pixel q, blurred by `blur` px: the two nearest levels, trilinear between. Grain nudges each
+// pixel's sample point, which reads as a sanded surface and costs one hash.
+float3 backdrop_back(texture2d<float> pyramid, constant BackdropUniforms *u, float2 q, float blur, float grain,
+                     float2 px) {
+  if (blur < .5) return backdrop_level(pyramid, u, q, 0.);
+  float2 jittered = q + (backdrop_grain_noise(px) - .5) * blur * grain * .8;
+  float lod = clamp(log2(blur) - .9, 0., u->max_lod - 1.), l = floor(lod);
+  return mix(backdrop_tent(pyramid, u, jittered, l), backdrop_tent(pyramid, u, jittered, l + 1.), lod - l);
+}
+
+constant float3 BACKDROP_LUMA = float3(.2126, .7152, .0722);
+
+fragment float4 backdrop_material_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant BackdropInstance *backdrops [[buffer(BackdropInputIndex_Backdrops)]],
+    constant BackdropUniforms *u [[buffer(BackdropInputIndex_Uniforms)]],
+    texture2d<float> pyramid [[texture(BackdropInputIndex_Pyramid)]]) {
+  BackdropInstance backdrop = backdrops[input.backdrop_id];
+  BackdropMaterialRows m = backdrop.material;
+  float bezel = m.shape.x, curve = m.shape.y, depth = m.shape.z, soft = m.shape.w;
+  float ior = m.optics.x, dispersion = m.optics.y, gap = m.optics.z, frost = m.optics.w;
+  float milk = m.show.x, stain = m.show.y, saturation = m.show.z, luminosity = m.show.w;
+  float grain = m.surface.x, edge = m.surface.y, shine = m.surface.z, opacity = m.surface.w;
+
+  float2 p = input.position.xy;
+  float2 half_size = float2(backdrop.bounds.size.width, backdrop.bounds.size.height) * .5;
+  float2 local = p - float2(backdrop.bounds.origin.x, backdrop.bounds.origin.y) - half_size;
+  float3 dg = backdrop_sdg_box(local, half_size, pick_corner_radius(local, backdrop.corner_radii));
+  float d = dg.x;
+  float2 g = dg.yz;
+  float cov = clamp(.5 - d, 0., 1.);
+  if (cov <= 0.) discard_fragment();
+
+  float2 o_r = 0., o_g = 0., o_b = 0.;
+  float dim = 0.;
+  float3 add = 0.;
+  if (backdrop.tier == BACKDROP_TIER_FULL) {
+    // Height profile across the bezel, flat beyond it. A circular arc meets the flat top abruptly and bends light
+    // across its whole width. A squircle, y = (1 - (1 - x)^4)^(1/4), stays nearly flat for most of the bezel and
+    // turns only at the very edge, so the lensing reads as a thin line.
+    float s = max(-d, 0.), bz = max(bezel, 1.), t = clamp(s / bz, 0., 1.), w = 1. - t, kk = max(curve, 1.002);
+    float root = sqrt(kk * kk - w * w), sq = pow(max(1. - w * w * w * w, 1e-4), .25);
+    float hgt = bz * mix(root - sqrt(kk * kk - 1.), sq, soft);
+    float2 tilt = g * mix(w / root, min(w * w * w / (sq * sq * sq), 6.), soft) * step(t, .9999);
+    float3 n = normalize(float3(tilt, 1.));
+    float thick = hgt + depth;
+    o_g = backdrop_bend(n, ior, thick, gap);
+    // Frost hides colour fringes, so a frosted pane bends all three channels together and samples once.
+    bool split = dispersion > 0. && frost < 3.;
+    o_r = split ? backdrop_bend(n, ior - dispersion, thick, gap) : o_g;
+    o_b = split ? backdrop_bend(n, ior + dispersion, thick, gap) : o_g;
+    // The dark rim: a hairline hugging the edge and a faint falloff inside it, for separation on pale backdrops.
+    dim = edge * (.42 * exp(-s / 1.3) + .1 * exp(-s / (bz * .5 + 3.)));
+    // The same normal lights the rim: two glints, a hairline on the edge, and a little Fresnel.
+    float2 ld = normalize(float2(u->light[0], u->light[1]));
+    float3 h1 = normalize(float3(ld * .55, 2.)), h2 = normalize(float3(-ld * .55, 2.));
+    float gloss = 90. * max(1., bz / 24.); // a wide dome turns slowly, so it needs a tighter glint
+    float sp = pow(max(dot(n, h1), 0.), gloss) + .25 * pow(max(dot(n, h2), 0.), gloss);
+    // A soft bezel trades the broad glint for a brighter hairline, strongest facing the light and facing away
+    // from it, and nearly gone on the sides between.
+    float facing = dot(g, ld), along = facing * facing;
+    float line = (1. - smoothstep(0., mix(1.8, 2.2, soft), s)) * mix(.25 + .75 * along, .05 + 1.7 * along * along, soft);
+    float rim = max(1. - n.z, 0.), fresnel = rim * rim * rim * .3;
+    add = float3(shine * (sp * mix(.9, .22, soft) + line * .55 + fresnel * mix(1., .35, soft)));
+  }
+
+  float3 c;
+  if (all(o_r == o_b)) {
+    c = backdrop_back(pyramid, u, p + o_g, frost, grain, p);
+  } else {
+    c = float3(backdrop_back(pyramid, u, p + o_r, frost, grain, p).r,
+               backdrop_back(pyramid, u, p + o_g, frost, grain, p).g,
+               backdrop_back(pyramid, u, p + o_b, frost, grain, p).b);
+  }
+  // Finish: saturation, then the tint's brightness (an acrylic's luminosity), milk, stain and the dark rim.
+  float3 tint = hsla_to_rgba(m.tint).rgb;
+  c = mix(float3(dot(c, BACKDROP_LUMA)), c, saturation);
+  c = clamp(c + (dot(tint, BACKDROP_LUMA) - dot(c, BACKDROP_LUMA)) * luminosity, 0., 1.);
+  c = mix(c, tint, milk) * (1. - dim);
+  // Stained glass filters light.
+  c = c * mix(float3(1.), tint, stain * cov) + add;
+  return float4(c, cov * opacity);
+}

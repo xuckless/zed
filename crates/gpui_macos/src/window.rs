@@ -2351,6 +2351,10 @@ impl PlatformWindow for MacWindow {
         None
     }
 
+    fn gpu_tier(&self) -> gpui::GpuTier {
+        self.0.lock().renderer.gpu_tier()
+    }
+
     fn debug_state(&self) -> serde_json::Value {
         let state = self.0.lock();
         let window = state.native_window();

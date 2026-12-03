@@ -1445,6 +1445,10 @@ impl PlatformWindow for IosWindow {
         None
     }
 
+    fn gpu_tier(&self) -> gpui::GpuTier {
+        self.renderer.lock().gpu_tier()
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         // iOS handles IME positioning automatically
     }
