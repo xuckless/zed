@@ -3,6 +3,7 @@ use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
     generic::{FdWrapper, Generic},
+    ping::{Ping, PingSource},
 };
 use core::str;
 use gpui::{Capslock, GraphicalEnvironment};
@@ -45,8 +46,8 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 use crate::linux::clock::Clock;
 
 use super::{
-    ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, XinputVersion, button_or_scroll_from_event_detail, check_reply,
+    ButtonOrScroll, FrameDemand, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms,
+    XimCallbackEvent, XimHandler, XinputVersion, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, is_pointer_emulated,
     modifiers_from_state, pressed_button_from_mask, touch_from_xinput, xcb_flush,
@@ -123,6 +124,11 @@ enum RefreshState {
         refresh_rate: Duration,
         event_loop_token: RegistrationToken,
     },
+    /// Visible, but its last tick neither presented nor asked for a frame: no timer until GPUI
+    /// wakes the window (`FrameDemand`, patch 0133).
+    Parked {
+        refresh_rate: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -190,6 +196,8 @@ pub struct X11ClientState {
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
+    /// Resumes the refresh timers of parked windows GPUI woke (`FrameDemand::wake`).
+    refresh_ping: Ping,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -502,11 +510,14 @@ impl X11Connection {
             None
         };
 
+        let (refresh_ping, refresh_ping_source) =
+            calloop::ping::make_ping().context("Failed to create the X11 refresh ping")?;
         let background_executor = common.borrow().background_executor.clone();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
                 registrations: Vec::new(),
+                refresh_ping,
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -562,7 +573,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, background_executor, refresh_ping_source)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -577,8 +588,20 @@ impl X11Client {
         &self,
         handle: &LoopHandle<'static, ()>,
         background_executor: gpui::BackgroundExecutor,
+        refresh_ping_source: PingSource,
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
+        let token = handle
+            .insert_source(refresh_ping_source, {
+                let this = this.clone();
+                move |_, _, _| {
+                    if let Some(client) = this.get_client() {
+                        client.0.borrow_mut().resume_refresh_loops();
+                    }
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize X11 refresh ping: {err:?}"))?;
+        self.0.borrow_mut().registrations.push(token);
         let xcb_connection = self.0.borrow().xcb_connection.clone();
 
         // Safety: Safe if xcb::Connection always returns a valid fd
@@ -1751,6 +1774,7 @@ impl X11Client {
             parent_window,
             xinput_version,
             is_bgr,
+            Rc::new(FrameDemand::new(state.refresh_ping.clone())),
         )?;
         check_reply(
             || "Failed to set XdndAware property",
@@ -1997,8 +2021,13 @@ impl X11ClientState {
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Hidden { .. }))
             | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
+            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. }))
+            | (true, refresh_state @ Some(RefreshState::Parked { .. })) => {
                 window_ref.refresh_state = refresh_state;
+            }
+            (false, Some(RefreshState::Parked { refresh_rate })) => {
+                window_ref.window.frames.set_parked(false);
+                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (
                 false,
@@ -2088,6 +2117,7 @@ impl X11ClientState {
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let window = window.window.clone();
                             drop(state);
+                            window.frames.begin_frame();
                             window.refresh(RequestFrameOptions {
                                 require_presentation: false,
                                 force_render: false,
@@ -2098,6 +2128,9 @@ impl X11ClientState {
                         xcb_connection
                     };
                     client.process_x11_events(&xcb_connection).log_err();
+                    if client.0.borrow_mut().park_refresh_loop(x_window) {
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
@@ -2108,6 +2141,50 @@ impl X11ClientState {
                 }
             })
             .expect("Failed to initialize window refresh timer")
+    }
+
+    /// Parks `x_window`'s refresh timer after a tick in which GPUI neither presented nor asked
+    /// for another frame; returns whether it parked.
+    fn park_refresh_loop(&mut self, x_window: xproto::Window) -> bool {
+        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+            return false;
+        };
+        let Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) = window_ref.refresh_state
+        else {
+            return false;
+        };
+        if !window_ref.window.frames.should_pause_after_frame() {
+            return false;
+        }
+        window_ref.window.frames.set_parked(true);
+        window_ref.refresh_state = Some(RefreshState::Parked { refresh_rate });
+        true
+    }
+
+    /// Starts the refresh timer of every parked window GPUI woke since it parked.
+    fn resume_refresh_loops(&mut self) {
+        let woken: Vec<_> = self
+            .windows
+            .iter()
+            .filter_map(|(&x_window, window_ref)| match window_ref.refresh_state {
+                Some(RefreshState::Parked { refresh_rate })
+                    if window_ref.window.frames.should_resume() =>
+                {
+                    Some((x_window, refresh_rate))
+                }
+                _ => None,
+            })
+            .collect();
+        for (x_window, refresh_rate) in woken {
+            let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+            if let Some(window_ref) = self.windows.get_mut(&x_window) {
+                window_ref.window.frames.set_parked(false);
+                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                    refresh_rate,
+                    event_loop_token,
+                });
+            }
+        }
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {

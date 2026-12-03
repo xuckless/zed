@@ -32,7 +32,7 @@ use std::{
     cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, XinputVersion};
+use super::{FrameDemand, X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, XinputVersion};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -317,6 +317,8 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    /// Whether the client's refresh timer for this window keeps ticking (patch 0133).
+    pub(crate) frames: Rc<FrameDemand>,
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -925,6 +927,7 @@ impl X11Window {
         parent_window: Option<X11WindowStatePtr>,
         xinput_version: XinputVersion,
         is_bgr: bool,
+        frames: Rc<FrameDemand>,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -948,6 +951,7 @@ impl X11Window {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
+            frames,
         };
 
         let state = ptr.state.borrow_mut();
@@ -1766,6 +1770,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) {
+        self.0.frames.did_present();
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {
@@ -1797,6 +1802,15 @@ impl PlatformWindow for X11Window {
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
         }
+    }
+
+    fn schedule_frame(&self) {
+        self.0.frames.wake();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frames = self.0.frames.clone();
+        Some(Rc::new(move || frames.wake()))
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
