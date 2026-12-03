@@ -5256,7 +5256,14 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// Multiplies the opacity of everything painted inside `f` by `opacity`; `None` leaves it as is.
+    /// This is what a `div`'s `opacity` style does to its subtree, available to any element, so a
+    /// wrapper can fade a child without adding a layout box around it. Call it with the same value
+    /// in prepaint and paint, as `div` does: a cached view below compares the opacity of both
+    /// phases to decide whether its painted output can be reused.
+    ///
+    /// This method should only be called during the prepaint or paint phase of element drawing.
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -5352,7 +5359,7 @@ impl Window {
     /// Obtain the current element opacity. This method should only be called during the
     /// prepaint phase of element drawing.
     #[inline]
-    pub(crate) fn element_opacity(&self) -> f32 {
+    pub fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
     }
